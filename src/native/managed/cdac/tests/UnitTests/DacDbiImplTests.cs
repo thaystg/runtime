@@ -30,6 +30,87 @@ public unsafe class DacDbiImplTests
     private const ulong CorDBDefaultEnCFunctionVersion = 1;
 
     [Theory]
+    [ClassData(typeof(MockTarget.StdArch))]
+    public void IsThreadMarkedDead_UsesOnlyStateAndRefreshesAfterFlush(MockTarget.Architecture arch)
+    {
+        const ulong ThreadAddress = 0x2000;
+        const int StateOffset = 12;
+        const uint RuntimeDead = 0x800;
+        TargetTestHelpers helpers = new(arch);
+        uint state = 0;
+        int reads = 0;
+        bool readable = true;
+        TestPlaceholderTarget target = new TestPlaceholderTarget.Builder(arch)
+            .AddTypes(new Dictionary<DataType, Target.TypeInfo>
+            {
+                [DataType.Thread] = new()
+                {
+                    Size = StateOffset + sizeof(uint),
+                    Fields = new Dictionary<string, Target.FieldInfo>
+                    {
+                        [nameof(Data.Thread.State)] = new() { Offset = StateOffset, TypeName = nameof(DataType.uint32) },
+                    },
+                },
+            })
+            .AddContract<IThread>("c1")
+            .UseReader((address, buffer) =>
+            {
+                reads++;
+                Assert.Equal(ThreadAddress + StateOffset, address);
+                Assert.Equal(sizeof(uint), buffer.Length);
+                if (!readable)
+                    return -1;
+
+                helpers.Write(buffer, state);
+                return 0;
+            })
+            .Build();
+        DacDbiImpl dacDbi = new(target, legacyObj: null, new());
+        uint[] states =
+        [
+            0,
+            (uint)ThreadState.Background,
+            RuntimeDead,
+            unchecked((uint)ThreadState.Detached),
+            (uint)ThreadState.Stopped,
+            unchecked((uint)(ThreadState.Stopped | ThreadState.Detached | ThreadState.Background)),
+            0,
+        ];
+
+        foreach (FlushScope flushScope in new[] { FlushScope.All, FlushScope.ForwardExecution })
+        {
+            foreach (uint flags in states)
+            {
+                state = flags;
+                target.Flush(flushScope);
+                int readsBefore = reads;
+                Interop.BOOL expected = (flags & (uint)ThreadState.Stopped) != 0 ? Interop.BOOL.TRUE : Interop.BOOL.FALSE;
+                Interop.BOOL result = Interop.BOOL.TRUE;
+
+                Assert.Equal(System.HResults.S_OK, dacDbi.IsThreadMarkedDead(ThreadAddress, &result));
+                Assert.Equal(expected, result);
+                state ^= (uint)ThreadState.Stopped;
+                Assert.Equal(System.HResults.S_OK, dacDbi.IsThreadMarkedDead(ThreadAddress, &result));
+                Assert.Equal(expected, result);
+                Assert.Equal(readsBefore + 1, reads);
+            }
+        }
+
+        Assert.Equal(System.HResults.S_OK, dacDbi.FlushCache());
+        readable = false;
+        Interop.BOOL failedResult = Interop.BOOL.TRUE;
+        Assert.Equal(new VirtualReadException().HResult, dacDbi.IsThreadMarkedDead(ThreadAddress, &failedResult));
+        Assert.Equal(Interop.BOOL.FALSE, failedResult);
+        int readsAfterFailure = reads;
+
+        readable = true;
+        state = (uint)ThreadState.Stopped;
+        Assert.Equal(System.HResults.S_OK, dacDbi.IsThreadMarkedDead(ThreadAddress, &failedResult));
+        Assert.Equal(Interop.BOOL.TRUE, failedResult);
+        Assert.Equal(readsAfterFailure + 1, reads);
+    }
+
+    [Theory]
     [MemberData(nameof(RuntimeProductVersions))]
     public void GetRuntimeVersion_ReportsTargetProductVersion(MockTarget.Architecture arch, string productVersion)
     {

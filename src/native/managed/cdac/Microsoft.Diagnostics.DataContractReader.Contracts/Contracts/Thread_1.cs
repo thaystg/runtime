@@ -125,6 +125,9 @@ internal readonly struct Thread_1 : IThread
         return result;
     }
 
+    ThreadState IThread.GetThreadState(TargetPointer threadPointer)
+        => GetThreadState((ThreadState_1)_target.ProcessedData.GetOrAdd<Data.Thread>(threadPointer).State);
+
     ThreadData IThread.GetThreadData(TargetPointer threadPointer)
     {
         Data.Thread thread = _target.ProcessedData.GetOrAdd<Data.Thread>(threadPointer);

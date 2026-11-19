@@ -216,6 +216,7 @@ public unsafe class ThreadTests
         IThread contract = target.Contracts.Thread;
         ThreadData data = contract.GetThreadData(new TargetPointer(thread!.Address));
         Assert.Equal(wrapped, (uint)data.State);
+        Assert.Equal(data.State, contract.GetThreadState(data.ThreadAddress));
         Assert.True(data.State.HasFlag(ThreadState.Background));
         Assert.True(data.State.HasFlag(ThreadState.WaitSleepJoin));
         Assert.True(data.State.HasFlag(ThreadState.CoInitialized));

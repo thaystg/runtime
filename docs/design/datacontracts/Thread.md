@@ -82,6 +82,7 @@ enum DebuggerControlledThreadState
 ``` csharp
 ThreadStoreData GetThreadStoreData();
 ThreadStoreCounts GetThreadCounts();
+ThreadState GetThreadState(TargetPointer threadPointer);
 ThreadData GetThreadData(TargetPointer threadPointer);
 void SetDebuggerControlledThreadState(TargetPointer thread, DebuggerControlledThreadState state);
 void ResetDebuggerControlledThreadState(TargetPointer thread, DebuggerControlledThreadState state);
@@ -192,6 +193,11 @@ DacThreadStoreCounts GetThreadCounts()
         BackgroundThreadCount: target.Read<int>(threadStore + /* ThreadStore::BackgroundCount offset */),,
         PendingThreadCount: target.Read<int>(threadStore + /* ThreadStore::PendingCount offset */),,
         DeadThreadCount: target.Read<int>(threadStore + /* ThreadStore::DeadCount offset */),,
+}
+
+ThreadState GetThreadState(TargetPointer address)
+{
+    return (ThreadState)(target.Read<uint>(address + /* Thread::State offset */) & /* mask of wrapped ThreadState bits */);
 }
 
 ThreadData GetThreadData(TargetPointer address)
