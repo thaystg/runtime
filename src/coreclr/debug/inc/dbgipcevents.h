@@ -1872,6 +1872,10 @@ struct MSLAYOUT DebuggerIPCEvent
             Portable<ULONG32> enCVersion;
             Portable<ULONG32> ilOffset;
             Portable<CorDebugExceptionNotificationStage> stage;
+            Portable<BOOL> messageAvailable;
+            Portable<ULONG32> messageLength;
+            Portable<BOOL> messageTruncated;
+            WCHAR message[501];
         } ExceptionNotification;
 
         struct MSLAYOUT

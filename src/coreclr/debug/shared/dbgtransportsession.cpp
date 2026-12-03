@@ -2256,6 +2256,10 @@ DWORD DbgTransportSession::GetEventSize(DebuggerIPCEvent *pEvent)
         cbAdditionalSize = sizeof(pEvent->FirstLogMessage);
         break;
 
+    case DB_IPCE_EXCEPTION_NOTIFICATION:
+        cbAdditionalSize = sizeof(pEvent->ExceptionNotification);
+        break;
+
     case DB_IPCE_CREATE_APP_DOMAIN:
         cbAdditionalSize = sizeof(pEvent->AppDomainData);
         break;

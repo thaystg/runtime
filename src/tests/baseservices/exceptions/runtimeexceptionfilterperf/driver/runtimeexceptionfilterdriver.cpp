@@ -162,8 +162,33 @@ namespace
             mdTypeDef typeDef,
             ICorDebugFunction* function,
             ULONG32 ilOffset,
-            CorDebugExceptionNotificationStage stage) override
+            CorDebugExceptionNotificationStage stage,
+            ULONG32 messageLength,
+            const WCHAR* message,
+            BOOL messageTruncated) override
         {
+            if (messageLength > 500 || (message == nullptr && (messageLength != 0 || messageTruncated)) ||
+                (messageTruncated != FALSE && messageTruncated != TRUE))
+            {
+                _invalidNotification.store(true);
+            }
+            if (_validateContract)
+            {
+                const std::vector<std::wstring> expected = {
+                    L"", L"", L"", std::wstring(499, L'a'), std::wstring(500, L'b'),
+                    std::wstring(500, L'c'), std::wstring(499, L'd'),
+                    std::wstring(498, L'e') + L"\xD83D\xDE00",
+                    std::wstring(L"left\0right", 10), L"stored"
+                };
+                long index = _notificationCallbacks.load();
+                if (index >= static_cast<long>(expected.size()) ||
+                    (message != nullptr) != (index >= 2) ||
+                    messageTruncated != (index == 5 || index == 6) ||
+                    (message != nullptr && std::wstring(message, messageLength) != expected[index]))
+                {
+                    _invalidNotification.store(true);
+                }
+            }
             if (exceptionModule == nullptr ||
                 typeDef == mdTypeDefNil ||
                 stage != COR_DEBUG_EXCEPTION_STAGE_FIRST_CHANCE)
@@ -595,7 +620,7 @@ namespace
             WaitForSingleObject(_exitEvent, 5'000);
 
             const long expectedCallbacks = _validateJmcRetry ? (_installFilter ? 0 : 3) :
-                (_validateContract ? 2 : 2'100L + 4L * samples * iterations);
+                (_validateContract ? 10 : 2'100L + 4L * samples * iterations);
             const long expectedStoppingCallbacks = _installFilter ? (_validateContract ? 2 : 0) : expectedCallbacks;
             const long callbacks = _callback != nullptr ? _callback->FirstChanceCallbacks() : -1;
             const long notifications = _callback != nullptr ? _callback->NotificationCallbacks() : -1;

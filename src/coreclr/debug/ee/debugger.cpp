@@ -8295,6 +8295,10 @@ void Debugger::SendExceptionNotification(
     mdTypeDef typeDef = mdTypeDefNil;
     mdMethodDef methodDef = mdMethodDefNil;
     ULONG32 enCVersion = 0;
+    WCHAR message[501] = {};
+    ULONG32 messageLength = 0;
+    BOOL messageAvailable = FALSE;
+    BOOL messageTruncated = FALSE;
     {
         GCX_COOP_EEINTERFACE();
         OBJECTHANDLE handle = g_pEEInterface->GetThreadException(pThread);
@@ -8304,6 +8308,26 @@ void Debugger::SendExceptionNotification(
         {
             pExceptionModule = pMT->GetModule();
             typeDef = pMT->GetCl();
+            if (IsException(pMT))
+            {
+                // Read the stored field only; managed getters may execute user code.
+                STRINGREF storedMessage = static_cast<EXCEPTIONREF>(throwable)->GetMessage();
+                if (storedMessage != nullptr)
+                {
+                    messageAvailable = TRUE;
+                    ULONG32 storedLength = storedMessage->GetStringLength();
+                    messageLength = min(storedLength, static_cast<ULONG32>(ARRAY_SIZE(message) - 1));
+                    const WCHAR* chars = storedMessage->GetBuffer();
+                    if (messageLength < storedLength && messageLength != 0 &&
+                        chars[messageLength - 1] >= 0xD800 && chars[messageLength - 1] <= 0xDBFF &&
+                        chars[messageLength] >= 0xDC00 && chars[messageLength] <= 0xDFFF)
+                    {
+                        messageLength--;
+                    }
+                    memcpy(message, chars, messageLength * sizeof(WCHAR));
+                    messageTruncated = messageLength < storedLength;
+                }
+            }
         }
     }
 
@@ -8345,6 +8369,10 @@ void Debugger::SendExceptionNotification(
     pEvent->ExceptionNotification.enCVersion = enCVersion;
     pEvent->ExceptionNotification.ilOffset = ilOffset;
     pEvent->ExceptionNotification.stage = stage;
+    pEvent->ExceptionNotification.messageAvailable = messageAvailable;
+    pEvent->ExceptionNotification.messageLength = messageLength;
+    pEvent->ExceptionNotification.messageTruncated = messageTruncated;
+    memcpy(pEvent->ExceptionNotification.message, message, sizeof(message));
     HRESULT hr = m_pRCThread->SendIPCEvent();
     _ASSERTE(SUCCEEDED(hr));
     SENDIPCEVENT_END;

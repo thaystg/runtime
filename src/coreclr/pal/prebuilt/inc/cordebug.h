@@ -4093,46 +4093,67 @@ enum CorDebugExceptionNotificationStage
 #ifndef __ICorDebugManagedCallback5_INTERFACE_DEFINED__
 #define __ICorDebugManagedCallback5_INTERFACE_DEFINED__
 
+/* interface ICorDebugManagedCallback5 */
+/* [unique][uuid][local][object] */
+
+
 EXTERN_C const IID IID_ICorDebugManagedCallback5;
 
 #if defined(__cplusplus) && !defined(CINTERFACE)
 
-    MIDL_INTERFACE("D27F462E-47FE-4DF4-AEF6-D6D659FB5EE9")
+    MIDL_INTERFACE("8C644B1E-3FD1-4AE9-B35A-C25100251118")
     ICorDebugManagedCallback5 : public IUnknown
     {
     public:
-        // Cached metadata only. Null function requires ULONG32_MAX IL offset.
         virtual HRESULT STDMETHODCALLTYPE ExceptionNotification(
-            ICorDebugProcess *pProcess,
-            ICorDebugThread *pThread,
-            ICorDebugModule *pExceptionModule,
-            mdTypeDef typeDef,
-            ICorDebugFunction *pFunction,
-            ULONG32 ilOffset,
-            CorDebugExceptionNotificationStage stage) = 0;
+            /* [in] */ ICorDebugProcess *pProcess,
+            /* [in] */ ICorDebugThread *pThread,
+            /* [unique][in] */ ICorDebugModule *pExceptionModule,
+            /* [in] */ mdTypeDef typeDef,
+            /* [unique][in] */ ICorDebugFunction *pFunction,
+            /* [in] */ ULONG32 ilOffset,
+            /* [in] */ CorDebugExceptionNotificationStage stage,
+            /* [in] */ ULONG32 messageLength,
+            /* [size_is][unique][in] */ const WCHAR *message,
+            /* [in] */ BOOL messageTruncated) = 0;
+
     };
 
-#else
+
+#else     /* C style interface */
 
     typedef struct ICorDebugManagedCallback5Vtbl
     {
         BEGIN_INTERFACE
 
+        DECLSPEC_XFGVIRT(IUnknown, QueryInterface)
         HRESULT ( STDMETHODCALLTYPE *QueryInterface )(
             ICorDebugManagedCallback5 * This,
-            REFIID riid,
-            _COM_Outptr_ void **ppvObject);
-        ULONG ( STDMETHODCALLTYPE *AddRef )(ICorDebugManagedCallback5 * This);
-        ULONG ( STDMETHODCALLTYPE *Release )(ICorDebugManagedCallback5 * This);
+            /* [in] */ REFIID riid,
+            /* [annotation][iid_is][out] */
+            _COM_Outptr_  void **ppvObject);
+
+        DECLSPEC_XFGVIRT(IUnknown, AddRef)
+        ULONG ( STDMETHODCALLTYPE *AddRef )(
+            ICorDebugManagedCallback5 * This);
+
+        DECLSPEC_XFGVIRT(IUnknown, Release)
+        ULONG ( STDMETHODCALLTYPE *Release )(
+            ICorDebugManagedCallback5 * This);
+
+        DECLSPEC_XFGVIRT(ICorDebugManagedCallback5, ExceptionNotification)
         HRESULT ( STDMETHODCALLTYPE *ExceptionNotification )(
             ICorDebugManagedCallback5 * This,
-            ICorDebugProcess *pProcess,
-            ICorDebugThread *pThread,
-            ICorDebugModule *pExceptionModule,
-            mdTypeDef typeDef,
-            ICorDebugFunction *pFunction,
-            ULONG32 ilOffset,
-            CorDebugExceptionNotificationStage stage);
+            /* [in] */ ICorDebugProcess *pProcess,
+            /* [in] */ ICorDebugThread *pThread,
+            /* [unique][in] */ ICorDebugModule *pExceptionModule,
+            /* [in] */ mdTypeDef typeDef,
+            /* [unique][in] */ ICorDebugFunction *pFunction,
+            /* [in] */ ULONG32 ilOffset,
+            /* [in] */ CorDebugExceptionNotificationStage stage,
+            /* [in] */ ULONG32 messageLength,
+            /* [size_is][unique][in] */ const WCHAR *message,
+            /* [in] */ BOOL messageTruncated);
 
         END_INTERFACE
     } ICorDebugManagedCallback5Vtbl;
@@ -4142,9 +4163,33 @@ EXTERN_C const IID IID_ICorDebugManagedCallback5;
         CONST_VTBL struct ICorDebugManagedCallback5Vtbl *lpVtbl;
     };
 
-#endif
 
-#endif  /* __ICorDebugManagedCallback5_INTERFACE_DEFINED__ */
+
+#ifdef COBJMACROS
+
+
+#define ICorDebugManagedCallback5_QueryInterface(This,riid,ppvObject)    \
+    ( (This)->lpVtbl -> QueryInterface(This,riid,ppvObject) )
+
+#define ICorDebugManagedCallback5_AddRef(This)    \
+    ( (This)->lpVtbl -> AddRef(This) )
+
+#define ICorDebugManagedCallback5_Release(This)    \
+    ( (This)->lpVtbl -> Release(This) )
+
+
+#define ICorDebugManagedCallback5_ExceptionNotification(This,pProcess,pThread,pExceptionModule,typeDef,pFunction,ilOffset,stage,messageLength,message,messageTruncated)    \
+    ( (This)->lpVtbl -> ExceptionNotification(This,pProcess,pThread,pExceptionModule,typeDef,pFunction,ilOffset,stage,messageLength,message,messageTruncated) )
+
+#endif /* COBJMACROS */
+
+
+#endif     /* C style interface */
+
+
+
+
+#endif     /* __ICorDebugManagedCallback5_INTERFACE_DEFINED__ */
 
 
 /* interface __MIDL_itf_cordebug_0000_0018 */

@@ -1411,7 +1411,7 @@ typedef enum CorDebugExceptionNotificationStage
 [
     object,
     local,
-    uuid(D27F462E-47FE-4DF4-AEF6-D6D659FB5EE9),
+    uuid(8C644B1E-3FD1-4AE9-B35A-C25100251118),
     pointer_default(unique)
 ]
 
@@ -1423,6 +1423,13 @@ interface ICorDebugManagedCallback5 : IUnknown
      * process state or call Continue from this callback. Optional module/function
      * objects describe cached metadata, not a live frame. ilOffset is an IL offset;
      * ULONG32_MAX means unavailable and is required when pFunction is null.
+     * message is a callback-lifetime snapshot of the stored exception message,
+     * not the result of invoking Message or ToString. It contains at most 500
+     * UTF-16 code units, counted by messageLength without a terminator. Embedded
+     * nulls are preserved. A null message means unavailable and requires zero
+     * length and FALSE messageTruncated; an available empty message is non-null.
+     * messageTruncated indicates that the stored message exceeded the snapshot.
+     * A valid surrogate pair is never split at the snapshot boundary.
      */
     HRESULT ExceptionNotification(
         [in] ICorDebugProcess* pProcess,
@@ -1431,7 +1438,10 @@ interface ICorDebugManagedCallback5 : IUnknown
         [in] mdTypeDef typeDef,
         [in, unique] ICorDebugFunction* pFunction,
         [in] ULONG32 ilOffset,
-        [in] CorDebugExceptionNotificationStage stage);
+        [in] CorDebugExceptionNotificationStage stage,
+        [in] ULONG32 messageLength,
+        [in, unique, size_is(messageLength)] const WCHAR* message,
+        [in] BOOL messageTruncated);
 }
 
 #pragma warning(disable:28718)	/* disable warning 28718 for interface ICorDebugManagedCallback2 */

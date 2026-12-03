@@ -174,6 +174,28 @@ public static class RuntimeExceptionFilterPerf
 
         try { throw new ArgumentException(); }
         catch (ArgumentException) { }
+
+        foreach (string message in new[]
+        {
+            string.Empty,
+            new string('a', 499),
+            new string('b', 500),
+            new string('c', 501),
+            new string('d', 499) + "\uD83D\uDE00",
+            new string('e', 498) + "\uD83D\uDE00",
+            "left\0right"
+        })
+        {
+            try { throw new OtherException(message); }
+            catch (OtherException) { }
+        }
+
+        try { throw new ThrowingMessageException(); }
+        catch (OtherException) { }
+        if (ThrowingMessageException.GetterCalls != 0)
+        {
+            throw new InvalidOperationException("Notification invoked an exception getter.");
+        }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -270,8 +292,31 @@ public static class RuntimeExceptionFilterPerf
     {
     }
 
-    private sealed class OtherException : Exception
+    private class OtherException : Exception
     {
+        public OtherException() { }
+        public OtherException(string message) : base(message) { }
+    }
+
+    private sealed class ThrowingMessageException : OtherException
+    {
+        public static int GetterCalls;
+        public ThrowingMessageException() : base("stored") { }
+
+        public override string Message
+        {
+            get
+            {
+                GetterCalls++;
+                throw new InvalidOperationException("Message getter must not run.");
+            }
+        }
+
+        public override string ToString()
+        {
+            GetterCalls++;
+            throw new InvalidOperationException("ToString must not run.");
+        }
     }
 
     private enum Scenario

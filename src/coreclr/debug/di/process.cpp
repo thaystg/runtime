@@ -5632,6 +5632,15 @@ void CordbProcess::RawDispatchEvent(
 
     case DB_IPCE_EXCEPTION_NOTIFICATION:
         {
+            const auto& notification = pEvent->ExceptionNotification;
+            ULONG32 messageLength = notification.messageLength;
+            if (messageLength > ARRAY_SIZE(notification.message) - 1 ||
+                (notification.messageAvailable != FALSE && notification.messageAvailable != TRUE) ||
+                (notification.messageTruncated != FALSE && notification.messageTruncated != TRUE) ||
+                (!notification.messageAvailable && (messageLength != 0 || notification.messageTruncated)))
+            {
+                IfFailThrow(E_INVALIDARG);
+            }
             if (pCallback5 != nullptr && pThread != nullptr)
             {
                 RSSmartPtr<CordbModule> pExceptionModule;
@@ -5665,7 +5674,10 @@ void CordbProcess::RawDispatchEvent(
                     pEvent->ExceptionNotification.typeDef,
                     pFunction,
                     ilOffset,
-                    pEvent->ExceptionNotification.stage);
+                    pEvent->ExceptionNotification.stage,
+                    messageLength,
+                    notification.messageAvailable ? notification.message : nullptr,
+                    notification.messageTruncated);
             }
         }
         break;
