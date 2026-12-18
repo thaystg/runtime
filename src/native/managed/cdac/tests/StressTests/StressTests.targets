@@ -9,10 +9,9 @@
     <DebuggeeConfiguration Condition="'$(DebuggeeConfiguration)' == ''">Release</DebuggeeConfiguration>
   </PropertyGroup>
 
-  <!-- Auto-discover debuggee projects -->
+  <!-- Auto-discover debuggee .csproj files -->
   <ItemGroup>
     <DebuggeeProject Include="$(DebuggeeDir)*/*.csproj" />
-    <DebuggeeProject Include="$(DebuggeeDir)*/*.ilproj" />
   </ItemGroup>
 
   <!-- Build all debuggees before running tests -->

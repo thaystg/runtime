@@ -9,8 +9,7 @@ namespace Microsoft.Diagnostics.DataContractReader.Contracts;
 public enum RejitState
 {
     Requested,
-    Active,
-    Unknown,
+    Active
 }
 
 public interface IReJIT : IContract

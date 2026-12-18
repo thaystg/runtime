@@ -46,7 +46,8 @@ internal partial class StackWalk_1 : IStackWalk
         StackDataFrameHandle handle,
         bool forGCReporting = false)
     {
-        IPlatformAgnosticContext callerContext = GetCallerContext(handle.Context);
+        IPlatformAgnosticContext callerContext = handle.Context.Clone();
+        callerContext.Unwind(_target);
         TargetPointer callerStackFrame = callerContext.StackPointer;
 
         bool isFilterFunclet = IsFilterFunclet(handle);
@@ -69,7 +70,9 @@ internal partial class StackWalk_1 : IStackWalk
                 else
                 {
                     // ExInfo::GetCallerSPOfParentOfNonExceptionallyInvokedFunclet
-                    return CallerStackPointer(callerContext);
+                    IPlatformAgnosticContext callerCallerContext = callerContext.Clone();
+                    callerCallerContext.Unwind(_target);
+                    return callerCallerContext.StackPointer;
                 }
             }
         }
@@ -106,7 +109,7 @@ internal partial class StackWalk_1 : IStackWalk
 
         // The funclet frame we are searching for in the fresh walk
         TargetPointer targetSP = funclet.Context.StackPointer;
-        byte[] seed = funclet.Context.GetBytes().ToArray();
+        byte[] seed = funclet.Context.GetBytes();
 
         bool foundTarget = false;
         TargetPointer skipTo = TargetPointer.Null;
@@ -196,7 +199,9 @@ internal partial class StackWalk_1 : IStackWalk
         TargetPointer callerStackPointer;
         if (handle.State is StackWalkState.Frameless)
         {
-            callerStackPointer = CallerStackPointer(handle);
+            IPlatformAgnosticContext callerContext = handle.Context.Clone();
+            callerContext.Unwind(_target);
+            callerStackPointer = callerContext.StackPointer;
         }
         else
         {

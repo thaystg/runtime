@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
@@ -12,6 +13,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.Diagnostics.DataContractReader.Data;
 using Microsoft.Diagnostics.DataContractReader.Contracts;
+using System.Collections.Frozen;
 
 namespace Microsoft.Diagnostics.DataContractReader;
 
@@ -36,9 +38,8 @@ public sealed unsafe class ContractDescriptorTarget : Target
     }
 
     private readonly Configuration _config;
-    private readonly TargetPointer _runtimeImageBase;
 
-    private DataTargetDelegates _dataTargetDelegates;
+    private readonly DataTargetDelegates _dataTargetDelegates;
 
     private readonly List<Descriptor> _descriptors = [];
 
@@ -51,12 +52,25 @@ public sealed unsafe class ContractDescriptorTarget : Target
     // queried for whether it has been published yet (IsSubDescriptorResolved).
     private readonly List<(string Name, TargetPointer Slot)> _pendingSubDescriptors = [];
 
-    private Dictionary<string, string> _contracts = [];
-    private Dictionary<string, GlobalValue> _globals = [];
-    private Dictionary<string, TypeInfo> _types = [];
+    private IReadOnlyDictionary<string, string> _contracts = new Dictionary<string, string>();
+    private IReadOnlyDictionary<string, GlobalValue> _globals = new Dictionary<string, GlobalValue>();
+    private IReadOnlyDictionary<string, TypeInfo> _types = new Dictionary<string, TypeInfo>();
 
-    public override ContractRegistry Contracts { get; }
-    public override IDataCache ProcessedData { get; }
+    private readonly ContractRegistry _contractRegistry;
+
+    public override ContractRegistry Contracts
+    {
+        get
+        {
+            // Debugger notifications (target writes, invalidate-all) are applied before contracts use kept results.
+            if (CrossStopCache.Enabled)
+                ProcessedData.ApplyPendingNotifications();
+
+            return _contractRegistry;
+        }
+    }
+
+    public override DataCache ProcessedData { get; }
 
     // A named sub-descriptor is resolved once its slot has been parsed (dropped from the pending
     // list) - or was never advertised at all. A slot that is still pending (the subordinate module
@@ -90,7 +104,6 @@ public sealed unsafe class ContractDescriptorTarget : Target
     /// <param name="setThreadContext">A callback to set a thread's context</param>
     /// <param name="allocVirtual">A callback to allocate virtual memory in the target</param>
     /// <param name="contractRegistrations">Registration actions that populate the contract registry (e.g., <see cref="Contracts.CoreCLRContracts.Register"/>)</param>
-    /// <param name="runtimeImageBase">The runtime image base address, or <see langword="default"/> when unavailable. This value is fixed for the lifetime of the target.</param>
     /// <returns>The target object.</returns>
     public static ContractDescriptorTarget Create(
         ulong contractDescriptor,
@@ -99,12 +112,11 @@ public sealed unsafe class ContractDescriptorTarget : Target
         GetTargetThreadContextDelegate getThreadContext,
         SetTargetThreadContextDelegate setThreadContext,
         AllocVirtualDelegate allocVirtual,
-        Action<ContractRegistry>[] contractRegistrations,
-        TargetPointer runtimeImageBase = default)
+        Action<ContractRegistry>[] contractRegistrations)
     {
         DataTargetDelegates dataTargetDelegates = new DataTargetDelegates(readFromTarget, writeToTarget, getThreadContext, setThreadContext, allocVirtual);
         Descriptor descriptor = ReadContractDescriptor(contractDescriptor, dataTargetDelegates);
-        return new ContractDescriptorTarget(descriptor, dataTargetDelegates, contractRegistrations, runtimeImageBase);
+        return new ContractDescriptorTarget(descriptor, dataTargetDelegates, contractRegistrations);
     }
 
     /// <summary>
@@ -120,7 +132,6 @@ public sealed unsafe class ContractDescriptorTarget : Target
     /// <param name="isLittleEndian">Whether the target is little-endian</param>
     /// <param name="pointerSize">The size of a pointer in bytes in the target process.</param>
     /// <param name="contractRegistrations">Registration actions that populate the contract registry (e.g., <see cref="Contracts.CoreCLRContracts.Register"/>)</param>
-    /// <param name="runtimeImageBase">The runtime image base address, or <see langword="default"/> when unavailable. This value is fixed for the lifetime of the target.</param>
     /// <returns>The target object.</returns>
     public static ContractDescriptorTarget Create(
         ContractDescriptorParser.ContractDescriptor contractDescriptor,
@@ -132,8 +143,7 @@ public sealed unsafe class ContractDescriptorTarget : Target
         AllocVirtualDelegate allocVirtual,
         bool isLittleEndian,
         int pointerSize,
-        Action<ContractRegistry>[]? contractRegistrations = null,
-        TargetPointer runtimeImageBase = default)
+        Action<ContractRegistry>[]? contractRegistrations = null)
     {
         return new ContractDescriptorTarget(
             new Descriptor
@@ -143,66 +153,42 @@ public sealed unsafe class ContractDescriptorTarget : Target
                 PointerData = globalPointerValues
             },
             new DataTargetDelegates(readFromTarget, writeToTarget, getThreadContext, setThreadContext, allocVirtual),
-            contractRegistrations ?? [], runtimeImageBase);
+            contractRegistrations ?? []);
     }
 
-    private ContractDescriptorTarget(Descriptor mainDescriptor, DataTargetDelegates dataTargetDelegates, Action<ContractRegistry>[] contractRegistrations, TargetPointer runtimeImageBase)
+    private ContractDescriptorTarget(Descriptor mainDescriptor, DataTargetDelegates dataTargetDelegates, Action<ContractRegistry>[] contractRegistrations)
     {
-        Contracts = new CachingContractRegistry(this, this.TryGetContractVersion, contractRegistrations);
+        _contractRegistry = new CachingContractRegistry(this, this.TryGetContractVersion, contractRegistrations);
         ProcessedData = new DataCache(this);
 
         _config = mainDescriptor.Config;
-        _runtimeImageBase = runtimeImageBase;
-        _dataTargetDelegates = dataTargetDelegates;
+        // With the cross-stop cache off the data target is used unchanged.
+        _dataTargetDelegates = CrossStopCache.Enabled ? dataTargetDelegates.WithReadRecording() : dataTargetDelegates;
 
         AddDescriptor(mainDescriptor);
         BuildDescriptors(forceBuild: true);
     }
 
-    public override bool TryGetRuntimeImageBase(out TargetPointer imageBase)
-    {
-        imageBase = _runtimeImageBase;
-        return imageBase != TargetPointer.Null;
-    }
-
-    /// <summary>Reports successful target memory reads until the returned scope is disposed.</summary>
-    /// <param name="reportRead">Receives successful memory reads as an address and size in bytes.</param>
-    /// <returns>A scope that restores the previous reader when disposed.</returns>
-    /// <remarks>Access to the target must be serialized. Nested scopes must be disposed in reverse order.</remarks>
-    public IDisposable RegisterReadCallback(Action<ulong, ulong> reportRead)
-    {
-        ReadCallbackScope scope = new(this, _dataTargetDelegates);
-        _dataTargetDelegates = _dataTargetDelegates.WithReadCallback(reportRead);
-        return scope;
-    }
-
-    /// <summary>Enumerates the target memory backing the loaded descriptors and their sub-descriptor pointer slots.</summary>
-    /// <returns>The native descriptor headers, JSON, pointer tables, and pointer slots.</returns>
-    /// <remarks>Does not read target memory. Externally supplied descriptors have no native backing ranges.</remarks>
-    public IEnumerable<TargetSpan> EnumerateDescriptorMemory()
-    {
-        foreach (Descriptor descriptor in _descriptors)
-        {
-            if (descriptor.HeaderMemory.Size != 0)
-                yield return descriptor.HeaderMemory;
-            if (descriptor.JsonMemory.Size != 0)
-                yield return descriptor.JsonMemory;
-            if (descriptor.PointerDataMemory.Size != 0)
-                yield return descriptor.PointerDataMemory;
-
-            foreach ((_, TargetPointer slot) in GetSubDescriptors(descriptor))
-            {
-                if (slot != TargetPointer.Null)
-                    yield return new TargetSpan(slot, (uint)PointerSize);
-            }
-        }
-    }
-
     public override void Flush(FlushScope scope)
     {
-        base.Flush(scope);
+        if (!CrossStopCache.Enabled)
+        {
+            base.Flush(scope);
+            BuildDescriptors();
+            return;
+        }
 
-        BuildDescriptors();
+        // The debugger may flush after the target resumed; cross-stop work here must not read the target.
+        string? previous = CrossStopCache.EnterPhase("flush");
+        try
+        {
+            base.Flush(scope);
+            BuildDescriptors();
+        }
+        finally
+        {
+            CrossStopCache.ExitPhase(previous);
+        }
     }
 
     private void AddDescriptor(Descriptor descriptor)
@@ -345,9 +331,9 @@ public sealed unsafe class ContractDescriptorTarget : Target
             }
         }
 
-        _contracts = contracts;
-        _globals = globals;
-        _types = types;
+        _contracts = contracts.ToFrozenDictionary();
+        _globals = globals.ToFrozenDictionary();
+        _types = types.ToFrozenDictionary();
     }
 
     private struct GlobalValue
@@ -362,9 +348,6 @@ public sealed unsafe class ContractDescriptorTarget : Target
         public Configuration Config { get; init; }
         public ContractDescriptorParser.ContractDescriptor ContractDescriptor { get; init; }
         public TargetPointer[] PointerData { get; init; }
-        public TargetSpan HeaderMemory { get; init; }
-        public TargetSpan JsonMemory { get; init; }
-        public TargetSpan PointerDataMemory { get; init; }
     }
 
     private static IEnumerable<(string Name, TargetPointer Slot)> GetSubDescriptors(Descriptor descriptor)
@@ -396,7 +379,6 @@ public sealed unsafe class ContractDescriptorTarget : Target
         ulong address,
         DataTargetDelegates dataTargetDelegates)
     {
-        ulong descriptorAddress = address;
         // Magic - uint64_t
         Span<byte> buffer = stackalloc byte[sizeof(ulong)];
         if (dataTargetDelegates.ReadFromTarget(address, buffer) < 0)
@@ -487,10 +469,7 @@ public sealed unsafe class ContractDescriptorTarget : Target
         {
             Config = config,
             ContractDescriptor = contractDescriptor,
-            PointerData = pointerData,
-            HeaderMemory = new(new(descriptorAddress), address - descriptorAddress + (uint)pointerSize),
-            JsonMemory = new(descriptorAddr, descriptorSize),
-            PointerDataMemory = new(pointerDataAddr, (ulong)pointerDataCount * (uint)pointerSize),
+            PointerData = pointerData
         };
     }
 
@@ -575,7 +554,13 @@ public sealed unsafe class ContractDescriptorTarget : Target
     /// <param name="address">Address to start writing to</param>
     public override void Write<T>(ulong address, T value)
     {
-        if (!TryWrite(address, _config.IsLittleEndian, _dataTargetDelegates, value))
+        bool written = TryWrite(address, _config.IsLittleEndian, _dataTargetDelegates, value);
+
+        // A failed write may still have modified target memory.
+        if (CrossStopCache.Enabled)
+            ProcessedData.EvictCrossStopRange(address, (ulong)sizeof(T), "cdac-write");
+
+        if (!written)
             throw new InvalidOperationException($"Failed to write {typeof(T)} at 0x{address:x8}.");
     }
 
@@ -638,7 +623,11 @@ public sealed unsafe class ContractDescriptorTarget : Target
 
     public override void WriteBuffer(ulong address, Span<byte> buffer)
     {
-        if (!TryWriteBuffer(address, buffer))
+        bool written = TryWriteBuffer(address, buffer);
+        if (CrossStopCache.Enabled)
+            ProcessedData.EvictCrossStopRange(address, (ulong)buffer.Length, "cdac-write");
+
+        if (!written)
             throw new InvalidOperationException($"Failed to write {buffer.Length} bytes at 0x{address:x8}.");
     }
 
@@ -998,12 +987,38 @@ public sealed unsafe class ContractDescriptorTarget : Target
     public sealed class DataCache : Target.IDataCache
     {
         private readonly ContractDescriptorTarget _target;
-        private readonly Dictionary<(ulong, RuntimeTypeHandle), object?> _readDataByAddress = [];
+        private readonly Dictionary<(ulong, Type), object?> _readDataByAddress = [];
+
+        // Cross-stop state, used only when CrossStopCache.Enabled is set.
+        private readonly Dictionary<(ulong, Type), KeptEntry> _kept = [];
+        private readonly Dictionary<(ulong, Type), byte[]> _snapshots = [];
+        private readonly HashSet<(ulong, Type)> _notKeepable = [];
+        private readonly Dictionary<string, TypeLayout?> _layouts = new(StringComparer.Ordinal);
+        private readonly List<(ulong Address, ulong Size)> _pendingWrites = [];
+        private int _epoch;
+        private int _seenPendingVersion;
+        private bool _invalidateAllPending;
+        private bool _inFlush;
+        private string? _disabledReason;
+        private string? _lastClearReason;
+
+        private sealed class KeptEntry(int checkedEpoch, byte[]? snapshot)
+        {
+            public int CheckedEpoch { get; set; } = checkedEpoch;
+            public byte[]? Snapshot { get; set; } = snapshot;
+        }
+
+        private sealed record TypeLayout(ulong Size, (string Name, int Offset, int Size)[] Fields);
 
         public DataCache(ContractDescriptorTarget target)
         {
             _target = target;
+            _seenPendingVersion = CrossStopCache.PendingVersion;
         }
+
+        public int Epoch => _epoch;
+
+        public string? CrossStopDisabledReason => _lastClearReason;
 
         public T GetOrAdd<T>(TargetPointer address) where T : IData<T>
         {
@@ -1011,8 +1026,13 @@ public sealed unsafe class ContractDescriptorTarget : Target
                 return result;
 
             T constructed = T.Create(_target, address);
-            if (_readDataByAddress.TryAdd((address, typeof(T).TypeHandle), constructed))
+            if (_readDataByAddress.TryAdd((address, typeof(T)), constructed))
+            {
+                if (CrossStopCache.Enabled && constructed is ICrossStopData crossStopData)
+                    OnCrossStopDataCreated(address, typeof(T), crossStopData);
+
                 return constructed;
+            }
 
             bool found = TryGet(address, out result);
             Debug.Assert(found);
@@ -1022,11 +1042,14 @@ public sealed unsafe class ContractDescriptorTarget : Target
         public bool TryGet<T>(ulong address, [NotNullWhen(true)] out T? data)
         {
             data = default;
-            if (!_readDataByAddress.TryGetValue((address, typeof(T).TypeHandle), out object? dataObj))
+            if (!_readDataByAddress.TryGetValue((address, typeof(T)), out object? dataObj))
                 return false;
 
             if (dataObj is T dataMaybe)
             {
+                if (CrossStopCache.Enabled && _kept.Count != 0 && !_inFlush && !CheckKeptOnFirstUse(address, typeof(T), dataObj))
+                    return false;
+
                 data = dataMaybe;
                 return true;
             }
@@ -1036,21 +1059,363 @@ public sealed unsafe class ContractDescriptorTarget : Target
 
         public void Clear()
         {
-            _readDataByAddress.Clear();
+            ClearCore(null);
         }
-    }
 
-    private sealed class ReadCallbackScope(ContractDescriptorTarget target, DataTargetDelegates original) : IDisposable
-    {
-        private bool _disposed;
-
-        public void Dispose()
+        private void ClearCore(string? reason)
         {
-            if (_disposed)
+            _readDataByAddress.Clear();
+            _kept.Clear();
+            _snapshots.Clear();
+            _notKeepable.Clear();
+            _lastClearReason = reason;
+            _epoch++;
+        }
+
+        /// <summary>
+        /// Keeps <see cref="ICrossStopData"/> entries that agree to survive a forward-execution flush and drops
+        /// everything else. Returns false (having cleared everything) if a debugger invalidate-all is pending or
+        /// cross-stop caching is disabled for this target.
+        /// </summary>
+        public bool TryClearForForwardExecution()
+        {
+            ApplyPendingNotifications();
+            string? reason = _disabledReason ?? (_invalidateAllPending ? "invalidate-all" : null);
+            if (reason is not null)
+            {
+                _invalidateAllPending = false;
+                ClearCore(reason);
+                return false;
+            }
+
+            int previousEpoch = _epoch;
+            HashSet<(ulong, Type)> keep = [];
+            List<(ulong, Type)> drop = [];
+            Dictionary<string, int> keptByType = new(StringComparer.Ordinal);
+            _inFlush = true;
+            try
+            {
+                // Decisions use only values read when each entry was created; nothing here reads the target.
+                List<(ulong Address, Type Type)> owned = [];
+                Queue<ICrossStopData> owners = new();
+                foreach (KeyValuePair<(ulong, Type), object?> pair in _readDataByAddress)
+                {
+                    if (pair.Value is ICrossStopData data && !data.RequiresKeptOwner && IsKeepable(pair.Key, data))
+                    {
+                        keep.Add(pair.Key);
+                        owners.Enqueue(data);
+                    }
+                }
+
+                while (owners.Count != 0)
+                {
+                    owned.Clear();
+                    try
+                    {
+                        owners.Dequeue().AddOwnedCrossStopEntries(owned);
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+
+                    foreach ((ulong, Type) key in owned)
+                    {
+                        if (!keep.Contains(key)
+                            && _readDataByAddress.TryGetValue(key, out object? value)
+                            && value is ICrossStopData data
+                            && data.RequiresKeptOwner
+                            && IsKeepable(key, data))
+                        {
+                            keep.Add(key);
+                            owners.Enqueue(data);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                _inFlush = false;
+            }
+
+            foreach (KeyValuePair<(ulong, Type), object?> pair in _readDataByAddress)
+            {
+                if (!keep.Contains(pair.Key))
+                {
+                    drop.Add(pair.Key);
+                    continue;
+                }
+
+                string typeName = ((ICrossStopData)pair.Value!).CrossStopTypeName;
+                keptByType[typeName] = keptByType.TryGetValue(typeName, out int count) ? count + 1 : 1;
+                if (!_kept.ContainsKey(pair.Key))
+                {
+                    _snapshots.Remove(pair.Key, out byte[]? snapshot);
+                    _kept[pair.Key] = new KeptEntry(previousEpoch, snapshot);
+                }
+            }
+
+            foreach ((ulong, Type) key in drop)
+            {
+                _readDataByAddress.Remove(key);
+                _kept.Remove(key);
+            }
+
+            _snapshots.Clear();
+            _notKeepable.Clear();
+            _lastClearReason = null;
+            _epoch++;
+
+            if (CrossStopCache.Logging)
+            {
+                foreach (KeyValuePair<string, int> pair in keptByType)
+                    CrossStopCache.RecordKept("data." + pair.Key, pair.Value);
+                CrossStopCache.RecordDropped(drop.Count);
+            }
+
+            return true;
+        }
+
+        private bool IsKeepable((ulong, Type) key, ICrossStopData data)
+        {
+            if (_notKeepable.Contains(key))
+                return false;
+
+            try
+            {
+                return data.CanKeepAcrossStops(_target);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public bool IsKeptAcrossStops<T>(ulong address) => _kept.ContainsKey((address, typeof(T)));
+
+        // Runs while the target is stopped (the entry is being created by an API call).
+        private void OnCrossStopDataCreated(ulong address, Type type, ICrossStopData data)
+        {
+            string? previous = CrossStopCache.EnterPhase("materialize");
+            try
+            {
+                data.MaterializeForCrossStop(_target);
+            }
+            catch
+            {
+                // Fields that cannot be read now would otherwise be read later; never keep such an entry.
+                _notKeepable.Add((address, type));
+                return;
+            }
+            finally
+            {
+                CrossStopCache.ExitPhase(previous);
+            }
+
+            if (data.DisablesCrossStopCache && _disabledReason is null)
+            {
+                _disabledReason = "disabled-by-" + data.CrossStopTypeName;
+                CrossStopCache.RecordInvalidation(_disabledReason, address, 0, -1);
+            }
+
+            if (CrossStopCache.Verify)
+            {
+                previous = CrossStopCache.EnterPhase("verify");
+                try
+                {
+                    if (TryReadSnapshot(address, data.CrossStopTypeName, out byte[]? snapshot))
+                        _snapshots[(address, type)] = snapshot;
+                }
+                finally
+                {
+                    CrossStopCache.ExitPhase(previous);
+                }
+            }
+        }
+
+        // Runs on the first use of a kept entry in a new stop, while the target is stopped.
+        private bool CheckKeptOnFirstUse(ulong address, Type type, object dataObj)
+        {
+            if (!_kept.TryGetValue((address, type), out KeptEntry? kept) || kept.CheckedEpoch == _epoch)
+                return true;
+
+            kept.CheckedEpoch = _epoch;
+            ICrossStopData data = (ICrossStopData)dataObj;
+            CrossStopCache.RecordKeptHit(data.CrossStopTypeName);
+
+            bool valid;
+            string? previous = CrossStopCache.EnterPhase("refresh");
+            try
+            {
+                valid = data.RefreshOnFirstUse(_target);
+            }
+            catch
+            {
+                valid = false;
+            }
+            finally
+            {
+                CrossStopCache.ExitPhase(previous);
+            }
+
+            if (!valid)
+            {
+                Remove((address, type));
+                CrossStopCache.RecordInvalidation("refresh-" + data.CrossStopTypeName, address, 0, 1);
+                return false;
+            }
+
+            if (CrossStopCache.Verify && kept.Snapshot is not null)
+            {
+                previous = CrossStopCache.EnterPhase("verify");
+                try
+                {
+                    kept.Snapshot = VerifySnapshot(address, data, kept.Snapshot);
+                }
+                finally
+                {
+                    CrossStopCache.ExitPhase(previous);
+                }
+            }
+
+            return true;
+        }
+
+        // Compares each primitive field of the kept snapshot with a fresh read and returns the fresh bytes.
+        private byte[] VerifySnapshot(ulong address, ICrossStopData data, byte[] snapshot)
+        {
+            TypeLayout? layout = GetLayout(data.CrossStopTypeName);
+            if (layout is null)
+                return snapshot;
+
+            byte[] fresh = new byte[snapshot.Length];
+            if (!_target.TryReadBuffer(address, fresh))
+            {
+                CrossStopCache.RecordVerify(_epoch, "data", data.CrossStopTypeName, address, null, 0, "readable", "unreadable", match: false);
+                return snapshot;
+            }
+
+            foreach ((string name, int offset, int size) in layout.Fields)
+            {
+                if (offset + size > snapshot.Length)
+                    continue;
+
+                ReadOnlySpan<byte> keptBytes = snapshot.AsSpan(offset, size);
+                ReadOnlySpan<byte> freshBytes = fresh.AsSpan(offset, size);
+                bool match = keptBytes.SequenceEqual(freshBytes);
+                CrossStopCache.RecordVerify(_epoch, "data", data.CrossStopTypeName, address, name, offset,
+                    match ? null : Convert.ToHexString(keptBytes), match ? null : Convert.ToHexString(freshBytes),
+                    match, data.IsVolatileField(name));
+            }
+
+            return fresh;
+        }
+
+        private bool TryReadSnapshot(ulong address, string typeName, [NotNullWhen(true)] out byte[]? snapshot)
+        {
+            snapshot = null;
+            TypeLayout? layout = GetLayout(typeName);
+            if (layout is null || layout.Size == 0 || layout.Size > 64 * 1024)
+                return false;
+
+            byte[] buffer = new byte[layout.Size];
+            if (!_target.TryReadBuffer(address, buffer))
+                return false;
+
+            snapshot = buffer;
+            return true;
+        }
+
+        private TypeLayout? GetLayout(string typeName)
+        {
+            if (_layouts.TryGetValue(typeName, out TypeLayout? layout))
+                return layout;
+
+            layout = null;
+            if (_target.TryGetTypeInfo(typeName, out TypeInfo info))
+            {
+                List<(string, int, int)> fields = [];
+                ulong extent = 0;
+                List<KeyValuePair<string, FieldInfo>> ordered = info.Fields.Where(f => f.Value.Offset >= 0).OrderBy(f => f.Value.Offset).ToList();
+                for (int i = 0; i < ordered.Count; i++)
+                {
+                    KeyValuePair<string, FieldInfo> field = ordered[i];
+                    int size = PrimitiveSize(field.Value.TypeName);
+                    if (size == 0 && field.Value.TypeName is null)
+                    {
+                        // Untyped field: assume it extends to the next field (or the type end), at most a pointer.
+                        long next = i + 1 < ordered.Count ? ordered[i + 1].Value.Offset : (long)(info.Size ?? (uint)(field.Value.Offset + _target.PointerSize));
+                        size = (int)Math.Clamp(next - field.Value.Offset, 0, _target.PointerSize);
+                    }
+
+                    if (size == 0)
+                        continue;
+
+                    fields.Add((field.Key, field.Value.Offset, size));
+                    extent = Math.Max(extent, (ulong)(field.Value.Offset + size));
+                }
+
+                layout = new TypeLayout(info.Size is uint typeSize && typeSize != 0 ? Math.Max(typeSize, extent) : extent, fields.ToArray());
+            }
+
+            _layouts[typeName] = layout;
+            return layout;
+        }
+
+        private int PrimitiveSize(string? typeName) => typeName switch
+        {
+            "pointer" or "nuint" or "nint" or "TargetPointer" or "TargetNUInt" or "CodePointer" => _target.PointerSize,
+            "uint8" or "int8" or "bool" => 1,
+            "uint16" or "int16" => 2,
+            "uint32" or "int32" => 4,
+            "uint64" or "int64" => 8,
+            _ => 0,
+        };
+
+        private void Remove((ulong, Type) key)
+        {
+            _readDataByAddress.Remove(key);
+            _kept.Remove(key);
+            _snapshots.Remove(key);
+            _notKeepable.Remove(key);
+        }
+
+        /// <summary>Applies debugger notifications (writes, invalidate-all) received since the last call.</summary>
+        public void ApplyPendingNotifications()
+        {
+            if (CrossStopCache.PendingVersion == _seenPendingVersion)
                 return;
 
-            target._dataTargetDelegates = original;
-            _disposed = true;
+            _pendingWrites.Clear();
+            _seenPendingVersion = CrossStopCache.GetPending(_seenPendingVersion, _pendingWrites, out bool invalidateAll);
+            if (invalidateAll)
+                _invalidateAllPending = true;
+
+            foreach ((ulong address, ulong size) in _pendingWrites)
+                EvictCrossStopRange(address, size, "dbi-write");
+        }
+
+        /// <summary>Drops cross-stop entries (data and contract results) that overlap [address, address + size).</summary>
+        public void EvictCrossStopRange(ulong address, ulong size, string cause)
+        {
+            ulong end = address + Math.Max(size, 1);
+            List<(ulong, Type)> evict = [];
+            foreach (KeyValuePair<(ulong, Type), object?> pair in _readDataByAddress)
+            {
+                if (pair.Value is not ICrossStopData data)
+                    continue;
+
+                ulong start = pair.Key.Item1;
+                ulong entryEnd = start + Math.Max(GetLayout(data.CrossStopTypeName)?.Size ?? 0, (ulong)_target.PointerSize);
+                if (start < end && address < entryEnd)
+                    evict.Add(pair.Key);
+            }
+
+            foreach ((ulong, Type) key in evict)
+                Remove(key);
+
+            _target._contractRegistry.EvictCrossStopRange(address, size);
+            CrossStopCache.RecordInvalidation(cause, address, size, evict.Count);
         }
     }
 
@@ -1064,6 +1429,18 @@ public sealed unsafe class ContractDescriptorTarget : Target
         public int ReadFromTarget(ulong address, Span<byte> buffer)
         {
             return readFromTarget(address, buffer);
+        }
+
+        public DataTargetDelegates WithReadRecording()
+        {
+            ReadFromTargetDelegate read = readFromTarget;
+            return new DataTargetDelegates(
+                (address, buffer) =>
+                {
+                    CrossStopCache.RecordRead(address, buffer.Length);
+                    return read(address, buffer);
+                },
+                writeToTarget, getThreadContext, setThreadContext, allocVirtual);
         }
 
         public int ReadFromTarget(ulong address, byte* buffer, uint bytesToRead)
@@ -1084,21 +1461,6 @@ public sealed unsafe class ContractDescriptorTarget : Target
         public int AllocVirtual(ulong size, out ulong allocatedAddress)
         {
             return allocVirtual(size, out allocatedAddress);
-        }
-
-        public DataTargetDelegates WithReadCallback(Action<ulong, ulong> reportRead)
-        {
-            ReadFromTargetDelegate reader = readFromTarget;
-            return new(
-                (address, buffer) =>
-                {
-                    int hr = reader(address, buffer);
-                    if (hr >= 0)
-                        reportRead(address, (ulong)buffer.Length);
-
-                    return hr;
-                },
-                writeToTarget, getThreadContext, setThreadContext, allocVirtual);
         }
     }
 }

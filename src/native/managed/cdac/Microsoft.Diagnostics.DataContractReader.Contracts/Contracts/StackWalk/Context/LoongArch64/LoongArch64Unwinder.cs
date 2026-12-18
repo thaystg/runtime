@@ -40,12 +40,7 @@ internal class LoongArch64Unwinder(Target target)
             return false;
 
         TargetPointer imageBase = _eman.GetUnwindInfoBaseAddress(cbh);
-        TargetPointer unwindInfoAddr = _eman.GetUnwindInfo(cbh);
-
-        if (unwindInfoAddr == TargetPointer.Null)
-            return false;
-
-        Data.RuntimeFunction functionEntry = _target.ProcessedData.GetOrAdd<Data.RuntimeFunction>(unwindInfoAddr);
+        Data.RuntimeFunction functionEntry = _target.ProcessedData.GetOrAdd<Data.RuntimeFunction>(_eman.GetUnwindInfo(cbh));
 
         ulong startingPc = context.Pc;
         ulong startingSp = context.Sp;

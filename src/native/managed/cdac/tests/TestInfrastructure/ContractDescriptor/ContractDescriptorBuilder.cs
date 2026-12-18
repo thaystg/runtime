@@ -230,6 +230,9 @@ public class ContractDescriptorBuilder : MockMemorySpace.Builder
         }
     }
 
+    /// <summary>Called with the address and size of every read made by targets created by <see cref="CreateTarget"/>.</summary>
+    public Action<ulong, int>? ReadObserver { get; set; }
+
     public ContractDescriptorTarget CreateTarget(DescriptorBuilder descriptor, params Action<ContractRegistry>[] additionalContractRegistrations)
     {
         if (_created)
@@ -241,7 +244,11 @@ public class ContractDescriptorBuilder : MockMemorySpace.Builder
 
         return ContractDescriptorTarget.Create(
             contractDescriptorAddress,
-            memoryContext.ReadFromTarget,
+            (address, buffer) =>
+            {
+                ReadObserver?.Invoke(address, buffer.Length);
+                return memoryContext.ReadFromTarget(address, buffer);
+            },
             memoryContext.WriteToTarget,
             (_, _, _) => throw new NotImplementedException("Tests do not provide GetTargetThreadContext"),
             (_, _) => throw new NotImplementedException("Tests do not provide SetTargetThreadContext"),

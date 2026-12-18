@@ -191,9 +191,9 @@ internal sealed class MethodValidation
             TargetCodePointer temporaryEntryPoint = GetTemporaryEntryPointIfExists(umd);
             if (temporaryEntryPoint != TargetCodePointer.Null)
             {
-                TargetPointer methodDesc = _target.Contracts.TryGetContract(out IPrecodeStubs precodeStubs)
-                    ? precodeStubs.GetMethodDescFromStubAddress(temporaryEntryPoint)
-                    : _target.Contracts.ExecutionManager.NonVirtualEntry2MethodDesc(temporaryEntryPoint);
+                TargetPointer methodDesc = _target.Contracts.FeatureFlags.IsEnabled(RuntimeFeature.PortableEntrypoints)
+                    ? _target.Contracts.ExecutionManager.NonVirtualEntry2MethodDesc(temporaryEntryPoint)
+                    : _target.Contracts.PrecodeStubs.GetMethodDescFromStubAddress(temporaryEntryPoint);
                 if (methodDesc != methodDescPointer)
                 {
                     return false;
@@ -226,8 +226,12 @@ internal sealed class MethodValidation
                 }
             }
         }
-        catch (System.Exception ex) when (ex is not VirtualReadException)
+        catch (System.Exception)
         {
+            // TODO(cdac): maybe don't swallow all exceptions? We could consider a richer contract that
+            // helps to track down what sort of memory corruption caused the validation to fail.
+            // TODO(cdac): we could also consider a more fine-grained exception type so we don't mask
+            // programmer mistakes in the cdac.
             return false;
         }
         return true;

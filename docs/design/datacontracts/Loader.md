@@ -86,7 +86,8 @@ bool TryGetLoadedImageContents(ModuleHandle handle, out TargetPointer baseAddres
 TargetPointer GetILAddr(TargetPointer peAssemblyPtr, int rva);
 TargetPointer GetFieldAddressFromRva(TargetPointer peAssemblyPtr, int rva);
 bool TryGetSymbolStream(ModuleHandle handle, out TargetPointer buffer, out uint size);
-IEnumerable<TargetPointer> GetAvailableTypeParams(ModuleHandle handle, uint? hash = null);
+IEnumerable<TargetPointer> GetAvailableTypeParams(ModuleHandle handle);
+IEnumerable<TargetPointer> GetAvailableTypeParams(ModuleHandle handle, uint hash);
 IEnumerable<TargetPointer> GetInstantiatedMethods(ModuleHandle handle);
 
 bool IsProbeExtensionResultValid(ModuleHandle handle);
@@ -169,8 +170,8 @@ enum ClrModifiableAssemblies : uint
 | `CGrowableSymbolStream` | `Buffer` | `pointer` | Pointer to the in-memory symbol stream buffer |
 | `CGrowableSymbolStream` | `Size` | `uint32` | Size of the symbol stream buffer in bytes |
 | `DynamicILBlobTable` | *(type size)* | `uint32` | Size in bytes of each table entry |
-| `DynamicILBlobTable` | `EntryIL` | `pointer` | Offset of the IL-body or RVA-field-data pointer within each entry |
-| `DynamicILBlobTable` | `EntryMethodToken` | `uint32` | Offset of the full MethodDef or FieldDef token within each entry |
+| `DynamicILBlobTable` | `EntryIL` | `pointer` | Offset of the IL pointer within each dynamic IL table entry |
+| `DynamicILBlobTable` | `EntryMethodToken` | `uint32` | Offset of the method token within each dynamic IL table entry |
 | `DynamicILBlobTable` | `Table` | `pointer` | Address of the SHash table |
 | `DynamicILBlobTable` | `TableSize` | `uint32` | Number of entries in the table |
 | `EEConfig` | `ModifiableAssemblies` | `uint32` | Edit and Continue configuration represented by `ClrModifiableAssemblies` |
@@ -199,7 +200,7 @@ enum ClrModifiableAssemblies : uint
 | `Module` | `Assembly` | `pointer` | Pointer to the containing assembly |
 | `Module` | `AvailableTypeParams` | `pointer` | Pointer to the available type-parameter hash table |
 | `Module` | `Base` | `pointer` | Base address of the module's loaded image |
-| `Module` | `DynamicILBlobTable` | `pointer` | Pointer to the token-keyed table of dynamically supplied IL bodies and RVA field data |
+| `Module` | `DynamicILBlobTable` | `pointer` | Pointer to the table of dynamically supplied IL bodies |
 | `Module` | `FieldDefToDescMap` | `pointer` | Pointer to the field-definition-to-field-descriptor lookup map |
 | `Module` | `FileName` | `pointer` | Pointer to the null-terminated UTF-16 module file name |
 | `Module` | `Flags` | `uint32` | Module state and capability flags |
@@ -309,12 +310,6 @@ IEnumerable<ModuleHandle> GetModuleHandles(TargetPointer appDomain, AssemblyIter
 
     foreach (TargetPointer pAssembly in arrayList.Elements)
     {
-        if (pAssembly == TargetPointer.Null)
-        {
-            // an unloaded assembly leaves an empty slot in the list, skip
-            continue;
-        }
-
         Assembly assembly = // read Assembly object at pAssembly
 
         // The Assemblies map 1:1 to Modules, however we must filter them based on the iterationFlags before returning.
@@ -332,7 +327,7 @@ IEnumerable<ModuleHandle> GetModuleHandles(TargetPointer appDomain, AssemblyIter
         }
 
         if ((assembly.NotifyFlags & ASSEMBLY_NOTIFYFLAGS_PROFILER_NOTIFIED) != 0 &&
-            iterationFlags.HasFlag(AssemblyIterationFlags.IncludeAvailableToProfilers))
+            !iterationFlags.HasFlag(AssemblyIterationFlags.IncludeAvailableToProfilers))
         {
             // The assembly has reached the state at which we would notify profilers,
             // and we're supposed to include such assemblies in the enumeration. So
@@ -378,7 +373,7 @@ IEnumerable<ModuleHandle> GetModuleHandles(TargetPointer appDomain, AssemblyIter
             }
 
             Module module = // read Module at assembly.Module
-            if (!((ModuleFlags)module.Flags).HasFlag(ModuleFlags.Tenured))
+            if (((ModuleFlags)module.Flags).HasFlag(ModuleFlags.Tenured))
             {
                 // Un-tenured collectible assemblies should not be returned. (This can only happen in a brief
                 // window during collectible assembly creation.
@@ -569,7 +564,7 @@ uint WebcilRvaToOffset(int rva, Data.PEImageLayout imageLayout)
         throw new InvalidOperationException("Negative RVA in Webcil image.");
 
     TargetPointer headerBase = imageLayout.Base;
-    // The webcil specification is found at docs/design/features/webcil.md
+    // The webcil specification is found at docs/design/mono/webcil.md
     Data.WebcilHeader webcilHeader = // read WebcilHeader at headerBase
     uint webcilHeaderSize = /* sizeof(WebcilHeader) + 4 if the VersionMajor of the header is 1 or greater */; // Size is defined in webcil spec
     uint webcilSectionSize = /* sizeof(WebcilSectionHeader) */; // Size is defined in webcil spec
@@ -612,7 +607,7 @@ bool TryGetSymbolStream(ModuleHandle handle, out TargetPointer buffer, out uint 
     return true;
 }
 
-IEnumerable<TargetPointer> GetAvailableTypeParams(ModuleHandle handle, uint? hash = null)
+IEnumerable<TargetPointer> GetAvailableTypeParams(ModuleHandle handle)
 {
     TargetPointer availableTypeParams = target.ReadPointer(handle.Address + /* Module::AvailableTypeParams offset */);
 
@@ -621,10 +616,19 @@ IEnumerable<TargetPointer> GetAvailableTypeParams(ModuleHandle handle, uint? has
     // EETypeHashTable is read as a DacEnumerableHash table.
     // For more information on how this is read, see section below.
     EETypeHashTable typeHashTable = // read EETypeHashTable at availableTypeParams
-    IEnumerable<EETypeHashTable.Entry> entries = hash is uint hashValue
-        ? typeHashTable.Lookup(hashValue)
-        : typeHashTable.Entries;
-    return entries.Select(entry => entry.TypeHandle);
+    return typeHashTable.Entries.Select(entry => entry.TypeHandle);
+}
+
+IEnumerable<TargetPointer> GetAvailableTypeParams(ModuleHandle handle, uint hash)
+{
+    TargetPointer availableTypeParams = target.ReadPointer(handle.Address + /* Module::AvailableTypeParams offset */);
+    if (availableTypeParams == TargetPointer.Null) yield break;
+
+    DacEnumerableHash table = new(target, availableTypeParams, target.GetTypeInfo(DataType.EETypeHashTable));
+    // Lookup reads selected buckets, including resize-linked arrays (see below).
+    // Clear the hot-entry flag; the caller must still compare the complete type key.
+    foreach (TargetPointer entry in table.Lookup(hash))
+        yield return target.ReadPointer(entry) & ~0x1ul;
 }
 
 IEnumerable<TargetPointer> GetInstantiatedMethods(ModuleHandle handle)
@@ -675,10 +679,6 @@ string GetSimpleName(ModuleHandle handle)
 
 string GetPath(ModuleHandle handle)
 {
-    ModuleFlags flags = GetFlags(handle);
-    if (flags.HasFlag(ModuleFlags.ReflectionEmit) || IsProbeExtensionResultValid(handle))
-        return string.Empty;
-
     TargetPointer pathStart = target.ReadPointer(handle.Address + /* Module::Path offset */);
     char[] path = // Read<char> from target starting at pathStart until null terminator
     return new string(path);
@@ -998,9 +998,10 @@ Full enumeration follows the existing runtime iterator and walks all buckets of 
 current array. Resizing the table while iterating is not supported. The next-array
 pointer and the current array's end-sentinel value are not required for enumeration.
 
-Supplying a non-null hash to `GetAvailableTypeParams` is an optional performance
-optimization, not a requirement for finding a constructed type. A null hash enumerates
-all candidates. Implementations may ignore the hash and return additional candidates;
+Supplying a hash to `GetAvailableTypeParams` is an optional performance optimization,
+not a requirement for finding a constructed type. Callers that do not compute a hash
+can use `GetAvailableTypeParams(handle)` to enumerate all candidates. Implementations
+of the hash-taking overload may ignore the hash and return additional candidates;
 callers must always compare the full type key.
 
 The bucket-based implementation reads only the table header initially. If `Count` is zero it returns

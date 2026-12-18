@@ -15,7 +15,7 @@ using System.Reflection;
 
 namespace Microsoft.Diagnostics.DataContractReader.Contracts;
 
-internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem
+internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem, ICrossStopContract
 {
     private const int TYPE_MASK_OFFSET = 27; // offset of type in field desc flags2
     private readonly Target _target;
@@ -38,8 +38,27 @@ internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem
     // allocate a new handle each time.
     private readonly Dictionary<TargetPointer, TargetTypeHandle> _targetTypeHandles = new();
 
+    // Cross-stop cache only (CrossStopCache.Enabled): MethodDesc pointers already validated, with their chunk and the
+    // stop in which the entry was last checked. MethodDesc data itself is re-read in every stop.
+    private readonly Dictionary<TargetPointer, (TargetPointer Chunk, int Epoch)> _validatedMethodDescs = new();
+
     public void Flush(FlushScope scope)
     {
+        _methodDescs.Clear();
+        if (scope == FlushScope.ForwardExecution && CrossStopCache.Enabled)
+        {
+            // Type data, constructed-type lookups and global well-known pointers cannot change while the target runs.
+            if (CrossStopCache.Logging)
+            {
+                CrossStopCache.RecordKept("rts.methodTables", _methodTables.Count);
+                CrossStopCache.RecordKept("rts.typeHandles", _typeHandles.Count);
+                CrossStopCache.RecordKept("rts.validatedMethodDescs", _validatedMethodDescs.Count);
+            }
+
+            return;
+        }
+
+        _validatedMethodDescs.Clear();
         _freeObjectMethodTablePointer.Clear();
         _objectMethodTablePointer.Clear();
         _continuationMethodTablePointer.Clear();
@@ -49,6 +68,44 @@ internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem
         _methodDescs.Clear();
         _typeHandles.Clear();
         _targetTypeHandles.Clear();
+    }
+
+    void ICrossStopContract.EvictRange(ulong address, ulong size)
+    {
+        ulong end = address + Math.Max(size, 1);
+        ulong methodTableSize = _target.GetTypeInfo(DataType.MethodTable).Size ?? (ulong)(16 * _target.PointerSize);
+        ulong methodDescSize = _target.GetTypeInfo(DataType.MethodDesc).Size ?? (ulong)(2 * _target.PointerSize);
+        bool Overlaps(TargetPointer start, ulong length) => start.Value < end && address < start.Value + length;
+
+        List<TargetPointer> methodTables = [];
+        foreach (TargetPointer key in _methodTables.Keys)
+        {
+            if (Overlaps(key, methodTableSize))
+                methodTables.Add(key);
+        }
+        foreach (TargetPointer key in methodTables)
+        {
+            _methodTables.Remove(key);
+            _targetTypeHandles.Remove(key);
+        }
+
+        List<TypeKey> typeHandles = [];
+        foreach (KeyValuePair<TypeKey, ITypeHandle> pair in _typeHandles)
+        {
+            if (Overlaps(pair.Value.Address, methodTableSize))
+                typeHandles.Add(pair.Key);
+        }
+        foreach (TypeKey key in typeHandles)
+            _typeHandles.Remove(key);
+
+        List<TargetPointer> methodDescs = [];
+        foreach (TargetPointer key in _validatedMethodDescs.Keys)
+        {
+            if (Overlaps(key, methodDescSize))
+                methodDescs.Add(key);
+        }
+        foreach (TargetPointer key in methodDescs)
+            _validatedMethodDescs.Remove(key);
     }
 
     private TargetTypeHandle GetOrCreateTargetTypeHandle(TargetPointer address)
@@ -158,7 +215,6 @@ internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem
     {
         IsLCGMethod = 0x00004000,
         IsILStub = 0x00008000,
-        IsDiagnosticsHidden = 0x00020000,
         ILStubTypeMask = 0x000007FF,
     }
 
@@ -170,7 +226,6 @@ internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem
         IsAsyncVariant = 0x4,
         Thunk = 0x10,
         ReturnDroppingThunk = 0x20,
-        CovariantForwardingThunk = 0x40,
     }
 
     [Flags]
@@ -603,170 +658,6 @@ internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem
         return true;
     }
 
-    // ENREGISTERED_PARAMTYPE_MAXSIZE on RISC-V and LoongArch64.
-    private const uint FpStructMaxSize = 16;
-    // Reader-side guard against corrupted target data; native FlattenFields has no such limit.
-    private const int FpStructMaxNestingDepth = 16;
-
-    public bool TryGetFpStructInRegistersClassification(ITypeHandle typeHandle, out FpStructInRegistersClassification classification)
-    {
-        classification = default;
-
-        RuntimeInfoArchitecture arch = _target.Contracts.RuntimeInfo.GetTargetArchitecture();
-        if (arch is not (RuntimeInfoArchitecture.RiscV64 or RuntimeInfoArchitecture.LoongArch64))
-            return false;
-
-        if (!typeHandle.IsMethodTable() || GetNumInstanceFieldBytes(typeHandle) > FpStructMaxSize)
-            return false;
-
-        FpStructField[] fields = new FpStructField[2];
-        int count = 0;
-        if (!FlattenFpStructFields(typeHandle, 0, fields, ref count, 0))
-            return false;
-
-        if (count == 0 || (!fields[0].IsFloatingPoint && (count == 1 || !fields[1].IsFloatingPoint)))
-            return false; // no floating-point fields
-
-        if (count == 2 && fields[0].Offset > fields[1].Offset)
-            (fields[0], fields[1]) = (fields[1], fields[0]);
-
-        classification = new FpStructInRegistersClassification(fields[0], count == 2 ? fields[1] : null);
-        return true;
-    }
-
-    // Mirrors FlattenFields (managed layout) in src/coreclr/vm/methodtable.cpp.
-    private bool FlattenFpStructFields(ITypeHandle typeHandle, uint structOffset, FpStructField[] fields, ref int count, int depth)
-    {
-        if (depth >= FpStructMaxNestingDepth)
-            return false;
-
-        IRuntimeTypeSystem rts = this;
-        int elementIndex = count;
-        int numFields = 0;
-        uint occupiedBytesMap = 0;
-        CorElementType lastFieldType = default;
-        uint lastFieldOffset = 0;
-        uint lastFieldSize = 0;
-        foreach (TargetPointer fd in rts.GetFieldDescList(typeHandle))
-        {
-            if (rts.IsFieldDescStatic(fd))
-                continue;
-            numFields++;
-
-            CorElementType type = rts.GetFieldDescType(fd);
-            uint fieldOffset = rts.GetFieldDescOffset(fd, null);
-            ITypeHandle? nested = null;
-            uint size;
-            if (type == CorElementType.ValueType)
-            {
-                nested = rts.GetFieldDescApproxTypeHandle(fd);
-                if (nested is null || !nested.IsMethodTable())
-                    return false;
-                size = GetNumInstanceFieldBytes(nested);
-            }
-            else
-            {
-                size = GetFpStructPrimitiveFieldSize(type);
-                if (size == 0)
-                    return false;
-            }
-
-            uint startOffset = structOffset + fieldOffset;
-            uint endOffset = startOffset + size;
-            if (endOffset > FpStructMaxSize)
-                return false;
-
-            uint fieldOccupation = (~0u << (int)startOffset) ^ (~0u << (int)endOffset);
-            if ((occupiedBytesMap & fieldOccupation) != 0)
-                return false; // fields overlap, treat as union
-            occupiedBytesMap |= fieldOccupation;
-
-            lastFieldType = type;
-            lastFieldOffset = fieldOffset;
-            lastFieldSize = size;
-
-            if (nested is not null)
-            {
-                if (!FlattenFpStructFields(nested, startOffset, fields, ref count, depth + 1))
-                    return false;
-            }
-            else if (size <= (uint)_target.PointerSize)
-            {
-                if (count >= 2)
-                    return false; // too many fields
-                fields[count++] = new FpStructField(type is CorElementType.R4 or CorElementType.R8, (byte)size, startOffset);
-            }
-            else
-            {
-                return false; // field is too big
-            }
-        }
-
-        // Mirrors HasImpliedRepeatedFields: inline arrays, and fixed buffers (a single primitive or value-type
-        // field at offset 0 of a type with layout whose size is a multiple of the field size).
-        Data.EEClass eeClass = GetClassData(typeHandle);
-        bool hasImpliedRepeatedFields = eeClass.IsInlineArray
-            || (numFields == 1
-                && (IsCorPrimitiveType(lastFieldType) || lastFieldType == CorElementType.ValueType)
-                && lastFieldOffset == 0
-                && eeClass.HasLayout
-                && lastFieldSize != 0
-                && GetNumInstanceFieldBytes(typeHandle) % lastFieldSize == 0);
-        if (!hasImpliedRepeatedFields)
-            return true;
-
-        if (numFields != 1 || lastFieldSize == 0)
-            return false;
-
-        uint numElements = GetNumInstanceFieldBytes(typeHandle) / lastFieldSize;
-        int fieldsPerElement = count - elementIndex;
-        if (fieldsPerElement == 0)
-        {
-            // Only InlineArrays can have an empty struct element type; such arrays use the integer calling convention.
-            return !eeClass.IsInlineArray;
-        }
-
-        if (numElements > 2)
-            return false; // array has too many elements
-
-        if (numElements == 2)
-        {
-            if (count + fieldsPerElement > 2)
-                return false; // array has too many fields per element
-
-            FpStructField element = fields[elementIndex];
-            uint startOffset = element.Offset + element.Size;
-            uint endOffset = startOffset + element.Size;
-            uint fieldOccupation = (~0u << (int)startOffset) ^ (~0u << (int)endOffset);
-            if ((occupiedBytesMap & fieldOccupation) != 0)
-                return false; // duplicated array element overlaps with other fields
-
-            fields[count++] = element with { Offset = startOffset };
-        }
-
-        return true;
-    }
-
-    // Mirrors CorTypeInfo::Size_NoThrow for the element types FlattenFields can encounter outside value types.
-    private uint GetFpStructPrimitiveFieldSize(CorElementType type)
-        => type switch
-        {
-            CorElementType.Boolean or CorElementType.I1 or CorElementType.U1 => 1,
-            CorElementType.Char or CorElementType.I2 or CorElementType.U2 => 2,
-            CorElementType.I4 or CorElementType.U4 or CorElementType.R4 => 4,
-            CorElementType.I8 or CorElementType.U8 or CorElementType.R8 => 8,
-            CorElementType.I or CorElementType.U or CorElementType.Ptr or CorElementType.FnPtr
-                or CorElementType.Class or CorElementType.Object or CorElementType.String
-                or CorElementType.Array or CorElementType.SzArray or CorElementType.Byref => (uint)_target.PointerSize,
-            _ => 0,
-        };
-
-    // Mirrors CorTypeInfo::IsPrimitiveType_NoThrow.
-    private static bool IsCorPrimitiveType(CorElementType type)
-        => (type >= CorElementType.Boolean && type <= CorElementType.R8)
-            || type == CorElementType.I
-            || type == CorElementType.U;
-
     // only called on validated method tables, so we don't need to re-validate the EEClass
     private Data.EEClass GetClassData(ITypeHandle typeHandle)
     {
@@ -810,7 +701,6 @@ internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem
 
     public bool ContainsGCPointers(ITypeHandle typeHandle) => !typeHandle.IsMethodTable() ? false : _methodTables[typeHandle.Address].Flags.ContainsGCPointers;
     public bool IsByRefLike(ITypeHandle typeHandle) => typeHandle.IsMethodTable() && _methodTables[typeHandle.Address].Flags.IsByRefLike;
-    public bool IsInlineArray(ITypeHandle typeHandle) => typeHandle.IsMethodTable() && GetClassData(typeHandle).IsInlineArray;
 
     private bool IsFeatureHfaTarget(out RuntimeInfoArchitecture arch)
     {
@@ -1152,7 +1042,7 @@ internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem
 
     public TargetPointer GetGCThreadStaticsBasePointer(ITypeHandle typeHandle, TargetPointer threadPtr)
     {
-        if (GetNumThreadStaticFields(typeHandle) == 0)
+        if (!typeHandle.IsMethodTable())
             return TargetPointer.Null;
         TargetPointer tlsIndexPtr = GetThreadStaticsInfo(typeHandle).GCTlsIndex;
         Contracts.IThread threadContract = _target.Contracts.Thread;
@@ -1161,7 +1051,7 @@ internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem
 
     public TargetPointer GetNonGCThreadStaticsBasePointer(ITypeHandle typeHandle, TargetPointer threadPtr)
     {
-        if (GetNumThreadStaticFields(typeHandle) == 0)
+        if (!typeHandle.IsMethodTable())
             return TargetPointer.Null;
         TargetPointer tlsIndexPtr = GetThreadStaticsInfo(typeHandle).NonGCTlsIndex;
         Contracts.IThread threadContract = _target.Contracts.Thread;
@@ -1537,6 +1427,9 @@ internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem
     }
 
     ITypeHandle? IRuntimeTypeSystem.GetConstructedType(ITypeHandle? typeHandle, CorElementType corElementType, int rank, ImmutableArray<ITypeHandle?> typeArguments, SignatureCallingConvention callConv)
+        => GetConstructedTypeCore(typeHandle, corElementType, rank, typeArguments, callConv);
+
+    private ITypeHandle? GetConstructedTypeCore(ITypeHandle? typeHandle, CorElementType corElementType, int rank, ImmutableArray<ITypeHandle?> typeArguments, SignatureCallingConvention callConv)
     {
         if (typeHandle is null && corElementType != CorElementType.FnPtr)
             return null;
@@ -1787,12 +1680,38 @@ internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem
         }
 
         TargetPointer methodDescChunkPointer;
-        if (validate)
+        if (validate && CrossStopCache.Enabled && _validatedMethodDescs.TryGetValue(methodDescPointer, out (TargetPointer Chunk, int Epoch) validated))
+        {
+            methodDescChunkPointer = validated.Chunk;
+            int epoch = _target.ProcessedData.Epoch;
+            if (CrossStopCache.Verify && validated.Epoch != epoch)
+            {
+                _validatedMethodDescs[methodDescPointer] = (validated.Chunk, epoch);
+                bool valid;
+                TargetPointer freshChunk;
+                string? previous = CrossStopCache.EnterPhase("verify");
+                try
+                {
+                    valid = _methodValidation.ValidateMethodDescPointer(methodDescPointer, out freshChunk);
+                }
+                finally
+                {
+                    CrossStopCache.ExitPhase(previous);
+                }
+
+                CrossStopCache.RecordVerify(epoch, "contract", "rts.validatedMethodDesc", methodDescPointer, "Chunk", 0,
+                    $"0x{validated.Chunk.Value:x}", valid ? $"0x{freshChunk.Value:x}" : "invalid", valid && freshChunk == validated.Chunk);
+            }
+        }
+        else if (validate)
         {
             if (!_methodValidation.ValidateMethodDescPointer(methodDescPointer, out methodDescChunkPointer))
             {
                 throw new ArgumentException("Invalid method desc pointer", nameof(methodDescPointer));
             }
+
+            if (CrossStopCache.Enabled)
+                _validatedMethodDescs[methodDescPointer] = (methodDescChunkPointer, _target.ProcessedData.Epoch);
         }
         else
         {
@@ -2076,40 +1995,6 @@ internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem
         return AsDynamicMethodDesc(methodDesc).IsILStub;
     }
 
-    public bool IsDiagnosticsHidden(MethodDescHandle methodDescHandle)
-    {
-        MethodDesc methodDesc = _methodDescs[methodDescHandle.Address];
-        if (methodDesc.Classification == MethodClassification.Dynamic)
-        {
-            DynamicMethodDesc dynamicMethod = AsDynamicMethodDesc(methodDesc);
-            if (dynamicMethod.IsILStub ||
-                dynamicMethod.ExtendedFlags.HasFlag(DynamicMethodDescExtendedFlags.IsDiagnosticsHidden))
-            {
-                return true;
-            }
-        }
-
-        AsyncMethodFlags flags = GetAsyncMethodFlags(methodDescHandle);
-        return IsWrapperStub(methodDesc) ||
-            (flags.HasFlag(AsyncMethodFlags.Thunk) &&
-                (flags.HasFlag(AsyncMethodFlags.ReturnDroppingThunk) ||
-                    flags.HasFlag(AsyncMethodFlags.CovariantForwardingThunk) ||
-                    !flags.HasFlag(AsyncMethodFlags.IsAsyncVariant)));
-    }
-
-    public bool IsDiagnosticsHiddenLCGMethod(MethodDescHandle methodDescHandle)
-    {
-        MethodDesc methodDesc = _methodDescs[methodDescHandle.Address];
-        if (methodDesc.Classification != MethodClassification.Dynamic)
-        {
-            return false;
-        }
-
-        DynamicMethodDesc dynamicMethod = AsDynamicMethodDesc(methodDesc);
-        return dynamicMethod.IsDynamicMethod &&
-            dynamicMethod.ExtendedFlags.HasFlag(DynamicMethodDescExtendedFlags.IsDiagnosticsHidden);
-    }
-
     public bool HasMDContextArg(MethodDescHandle methodDescHandle)
     {
         MethodDesc methodDesc = _methodDescs[methodDescHandle.Address];
@@ -2234,9 +2119,8 @@ internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem
         MethodDesc md = _methodDescs[methodDesc.Address];
         if (md.IsEligibleForTieredCompilation)
             return true;
-        // MethodDesc::IsEligibleForReJIT. The ReJIT contract is advertised only with PROFILING_SUPPORTED;
-        // targets without it (wasm) also lack FEATURE_REJIT, so nothing is ReJIT-eligible.
-        if (_target.Contracts.TryGetContract(out IReJIT reJit) && reJit.IsEnabled())
+        // MethodDesc::IsEligibleForReJIT
+        if (_target.Contracts.TryGetContract(out IReJIT rejit) && rejit.IsEnabled())
         {
             if (!md.IsIL)
                 return false;
@@ -2307,18 +2191,11 @@ internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem
         MethodDesc methodDesc = _methodDescs[methodDescHandle.Address];
         ITypeHandle methodTable = GetTypeHandle(methodDesc.MethodTable);
         ITypeHandle canonicalMethodTable = GetTypeHandle(GetCanonicalMethodTable(methodTable));
-        TargetPointer module = GetModule(methodTable);
-        AsyncMethodFlags methodFlags = ((IRuntimeTypeSystem)this).GetAsyncMethodFlags(methodDescHandle);
-        bool matchSlot = methodDesc.Slot != ushort.MaxValue &&
-            methodFlags.HasFlag(AsyncMethodFlags.IsAsyncVariant) &&
-            !methodFlags.HasFlag(AsyncMethodFlags.ReturnDroppingThunk);
 
         foreach (MethodDescHandle candidateHandle in GetIntroducedMethods(canonicalMethodTable))
         {
             MethodDesc candidate = _methodDescs[candidateHandle.Address];
-            if (matchSlot ? candidate.Slot != methodDesc.Slot :
-                candidate.Token != methodDesc.Token ||
-                GetModule(GetTypeHandle(candidate.MethodTable)) != module)
+            if (candidate.Slot != methodDesc.Slot)
                 continue;
 
             AsyncMethodFlags flags = ((IRuntimeTypeSystem)this).GetAsyncMethodFlags(candidateHandle);
@@ -2405,7 +2282,24 @@ internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem
             return TargetPointer.Null;
         }
 
-        return _target.Contracts.ExecutionManager.NonVirtualEntry2MethodDesc(pCode);
+        return GetMethodDescForEntrypoint(pCode);
+    }
+
+    private readonly TargetPointer GetMethodDescForEntrypoint(TargetCodePointer pCode)
+    {
+        // standard path, ask ExecutionManager for the MethodDesc
+        IExecutionManager executionManager = _target.Contracts.ExecutionManager;
+        if (executionManager.GetCodeBlockHandle(pCode) is CodeBlockHandle cbh)
+        {
+            TargetPointer methodDescPtr = executionManager.GetMethodDesc(cbh);
+            return methodDescPtr;
+        }
+
+        // stub path, read address as a Precode and read MethodDesc from it
+        {
+            TargetPointer methodDescPtr = _target.Contracts.PrecodeStubs.GetMethodDescFromStubAddress(pCode);
+            return methodDescPtr;
+        }
     }
 
     TargetCodePointer IRuntimeTypeSystem.GetSlot(ITypeHandle typeHandle, uint slot)
@@ -2535,8 +2429,6 @@ internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem
             result |= AsyncMethodFlags.Thunk;
         if ((raw & AsyncMethodFlags_1.ReturnDroppingThunk) != 0)
             result |= AsyncMethodFlags.ReturnDroppingThunk;
-        if ((raw & AsyncMethodFlags_1.CovariantForwardingThunk) != 0)
-            result |= AsyncMethodFlags.CovariantForwardingThunk;
         return result;
     }
 

@@ -170,8 +170,6 @@ internal sealed class MockVirtualIPRangeSection : TypedView
             .AddPointerField(NextFieldName)
             .Build<MockVirtualIPRangeSection>();
 
-    public ulong RangeSectionAddress => GetFieldAddress(RangeSectionFieldName);
-
     public ulong Next
     {
         get => ReadPointerField(NextFieldName);
@@ -440,49 +438,31 @@ internal sealed class MockReadyToRunInfo : TypedView
     private const string ImportSectionsFieldName = "ImportSections";
     private const string NumImportSectionsFieldName = "NumImportSections";
     private const string MinVirtualIPFieldName = "MinVirtualIP";
-    private const string GCInfoBaseFieldName = "GCInfoBase";
 
-    public static Layout<MockReadyToRunInfo> CreateLayout(MockTarget.Architecture architecture, int hashMapStride, bool isWasm = false)
-    {
-        SequentialLayoutBuilder builder = new SequentialLayoutBuilder("ReadyToRunInfo", architecture)
+    public static Layout<MockReadyToRunInfo> CreateLayout(MockTarget.Architecture architecture, int hashMapStride)
+        => new SequentialLayoutBuilder("ReadyToRunInfo", architecture)
             .AddPointerField(ReadyToRunHeaderFieldName)
             .AddPointerField(CompositeInfoFieldName)
             .AddUInt32Field(NumRuntimeFunctionsFieldName)
-            .AddPointerField(RuntimeFunctionsFieldName);
-        if (!isWasm)
-        {
-            builder.AddUInt32Field(NumHotColdMapFieldName)
-                .AddPointerField(HotColdMapFieldName)
-                .AddPointerField(DelayLoadMethodCallThunksFieldName);
-        }
-        builder
+            .AddPointerField(RuntimeFunctionsFieldName)
+            .AddUInt32Field(NumHotColdMapFieldName)
+            .AddPointerField(HotColdMapFieldName)
+            .AddPointerField(DelayLoadMethodCallThunksFieldName)
             .AddPointerField(DebugInfoSectionFieldName)
             .AddPointerField(ExceptionInfoSectionFieldName)
             .AddPointerField(ImportSectionsFieldName)
             .AddUInt32Field(NumImportSectionsFieldName)
             .AddField(EntryPointToMethodDescMapFieldName, hashMapStride)
             .AddPointerField(LoadedImageBaseFieldName)
-            .AddPointerField(CompositeFieldName);
-        if (isWasm)
-        {
-            builder.AddPointerField(MinVirtualIPFieldName)
-                .AddPointerField(GCInfoBaseFieldName);
-        }
-        return builder.Build<MockReadyToRunInfo>();
-    }
-
-    public bool HasHotColdMap => Array.Exists(Layout.Fields, static f => f.Name == NumHotColdMapFieldName);
+            .AddPointerField(CompositeFieldName)
+            // WASM-only: base virtual IP for the module's ReadyToRun functions (nullable field).
+            .AddPointerField(MinVirtualIPFieldName)
+            .Build<MockReadyToRunInfo>();
 
     public ulong CompositeInfo
     {
         get => ReadPointerField(CompositeInfoFieldName);
         set => WritePointerField(CompositeInfoFieldName, value);
-    }
-
-    public ulong ReadyToRunHeader
-    {
-        get => ReadPointerField(ReadyToRunHeaderFieldName);
-        set => WritePointerField(ReadyToRunHeaderFieldName, value);
     }
 
     public uint NumRuntimeFunctions
@@ -515,18 +495,6 @@ internal sealed class MockReadyToRunInfo : TypedView
         set => WritePointerField(ExceptionInfoSectionFieldName, value);
     }
 
-    public ulong DebugInfoSection
-    {
-        get => ReadPointerField(DebugInfoSectionFieldName);
-        set => WritePointerField(DebugInfoSectionFieldName, value);
-    }
-
-    public ulong Composite
-    {
-        get => ReadPointerField(CompositeFieldName);
-        set => WritePointerField(CompositeFieldName, value);
-    }
-
     public ulong DelayLoadMethodCallThunks
     {
         get => ReadPointerField(DelayLoadMethodCallThunksFieldName);
@@ -545,36 +513,6 @@ internal sealed class MockReadyToRunInfo : TypedView
     {
         get => ReadPointerField(MinVirtualIPFieldName);
         set => WritePointerField(MinVirtualIPFieldName, value);
-    }
-
-    public ulong GCInfoBase
-    {
-        get => ReadPointerField(GCInfoBaseFieldName);
-        set => WritePointerField(GCInfoBaseFieldName, value);
-    }
-}
-
-internal sealed class MockReadyToRunHeader : TypedView
-{
-    private const string MajorVersionFieldName = "MajorVersion";
-    private const string MinorVersionFieldName = "MinorVersion";
-
-    public static Layout<MockReadyToRunHeader> CreateLayout(MockTarget.Architecture architecture)
-        => new SequentialLayoutBuilder("ReadyToRunHeader", architecture)
-            .AddUInt16Field(MajorVersionFieldName)
-            .AddUInt16Field(MinorVersionFieldName)
-            .Build<MockReadyToRunHeader>();
-
-    public ushort MajorVersion
-    {
-        get => ReadUInt16Field(MajorVersionFieldName);
-        set => WriteUInt16Field(MajorVersionFieldName, value);
-    }
-
-    public ushort MinorVersion
-    {
-        get => ReadUInt16Field(MinorVersionFieldName);
-        set => WriteUInt16Field(MinorVersionFieldName, value);
     }
 }
 
@@ -684,7 +622,6 @@ internal sealed class MockExecutionManagerBuilder
     private const uint CodeHeapRangeSectionFlag = 0x02;
     private const uint RangeListRangeSectionFlag = 0x04;
     private const uint InterpreterRangeSectionFlag = 0x0A; // CodeHeap | Interpreter
-    private const uint VirtualIPRangeSectionFlag = 0x10;
     private const string EEJitManagerGlobalName = "EEJitManagerGlobalPointer";
     private const int RangeSectionMapBitsPerLevel = 8;
 
@@ -705,7 +642,7 @@ internal sealed class MockExecutionManagerBuilder
         NibbleMapStart = 0x00ee_0000,
         NibbleMapEnd = 0x00ef_0000,
         ExecutionManagerStart = 0x0033_4000,
-        ExecutionManagerEnd = 0x0037_4000,
+        ExecutionManagerEnd = 0x0033_5000,
     };
 
     private readonly struct RangeSectionMapCursor
@@ -744,14 +681,12 @@ internal sealed class MockExecutionManagerBuilder
     internal Layout<MockRealCodeHeader> RealCodeHeaderLayout { get; }
     internal Layout<MockInterpreterRealCodeHeader> InterpreterRealCodeHeaderLayout { get; }
     internal Layout<MockReadyToRunInfo> ReadyToRunInfoLayout { get; }
-    internal Layout<MockReadyToRunHeader> ReadyToRunHeaderLayout { get; }
     internal Layout<MockEEJitManager> EEJitManagerLayout { get; }
     internal Layout<MockDynamicFunctionTable> DynamicFunctionTableLayout { get; }
     internal Layout<MockLoaderModule> ModuleLayout { get; }
     internal Layout<MockCodeRangeMapRangeList> CodeRangeMapRangeListLayout { get; }
     internal Layout<MockImageDataDirectory> ImageDataDirectoryLayout { get; }
-    internal Layout<MockRuntimeFunction> RuntimeFunctionLayout { get; }
-    internal Layout? WasmRuntimeFunctionGroupLayout { get; }
+    internal Layout<MockRuntimeFunction> RuntimeFunctionLayout => _runtimeFunctions.RuntimeFunctionLayout;
     internal Layout<MockUnwindInfo> UnwindInfoLayout => _runtimeFunctions.UnwindInfoLayout;
     internal (string Name, ulong Value)[] Globals { get; private set; }
     internal ulong EEJitManagerAddress { get; }
@@ -759,7 +694,6 @@ internal sealed class MockExecutionManagerBuilder
     internal ulong RangeSectionMapTopLevelAddress => _rangeSectionMapTopLevelAddress;
 
     private readonly MockRuntimeFunctionsBuilder _runtimeFunctions;
-    private readonly MockMemorySpace.BumpAllocator? _wasmRuntimeFunctionsAllocator;
     private readonly MockMemorySpace.BumpAllocator _rangeSectionMapAllocator;
     private readonly MockMemorySpace.BumpAllocator _nibbleMapAllocator;
     private readonly MockMemorySpace.BumpAllocator _allocator;
@@ -769,28 +703,19 @@ internal sealed class MockExecutionManagerBuilder
     private readonly ulong _rangeSectionMapTopLevelAddress;
     private readonly int _rangeSectionMapLevelsCount;
     private readonly int _rangeSectionMapMaxSetBit;
-    private ulong _virtualIPRangeListGlobalAddress;
 
-    internal MockExecutionManagerBuilder(string version, MockTarget.Architecture arch, AllocationRange allocationRange, ulong allCodeHeaps = 0, bool isWasm = false)
-        : this(version, new MockMemorySpace.Builder(new TargetTestHelpers(arch)), allocationRange, allCodeHeaps, isWasm)
+    internal MockExecutionManagerBuilder(string version, MockTarget.Architecture arch, AllocationRange allocationRange, ulong allCodeHeaps = 0)
+        : this(version, new MockMemorySpace.Builder(new TargetTestHelpers(arch)), allocationRange, allCodeHeaps)
     {
     }
 
-    internal MockExecutionManagerBuilder(string version, MockMemorySpace.Builder builder, AllocationRange allocationRange, ulong allCodeHeaps = 0, bool isWasm = false)
+    internal MockExecutionManagerBuilder(string version, MockMemorySpace.Builder builder, AllocationRange allocationRange, ulong allCodeHeaps = 0)
     {
         ArgumentNullException.ThrowIfNull(builder);
 
         Version = version;
         Builder = builder;
-        _runtimeFunctions = new MockRuntimeFunctionsBuilder(builder, includeEndAddress: !isWasm);
-        RuntimeFunctionLayout = isWasm
-            ? MockWasmRuntimeFunctions.CreateRuntimeFunctionLayout(builder.TargetTestHelpers.Arch)
-            : _runtimeFunctions.RuntimeFunctionLayout;
-        if (isWasm)
-        {
-            WasmRuntimeFunctionGroupLayout = MockWasmRuntimeFunctions.CreateGroupLayout(builder.TargetTestHelpers.Arch);
-            _wasmRuntimeFunctionsAllocator = builder.CreateAllocator(0x7000_0000, 0x7080_0000, minAlign: MockWasmRuntimeFunctions.GroupSize);
-        }
+        _runtimeFunctions = new MockRuntimeFunctionsBuilder(builder);
         _rangeSectionMapAllocator = Builder.CreateAllocator(allocationRange.RangeSectionMapStart, allocationRange.RangeSectionMapEnd);
         _nibbleMapAllocator = Builder.CreateAllocator(allocationRange.NibbleMapStart, allocationRange.NibbleMapEnd);
         _allocator = Builder.CreateAllocator(allocationRange.ExecutionManagerStart, allocationRange.ExecutionManagerEnd);
@@ -815,8 +740,7 @@ internal sealed class MockExecutionManagerBuilder
         HostCodeHeapLayout = MockHostCodeHeap.CreateLayout(architecture);
         RealCodeHeaderLayout = MockRealCodeHeader.CreateLayout(architecture);
         InterpreterRealCodeHeaderLayout = MockInterpreterRealCodeHeader.CreateLayout(architecture);
-        ReadyToRunInfoLayout = MockReadyToRunInfo.CreateLayout(architecture, hashMapStride, isWasm);
-        ReadyToRunHeaderLayout = MockReadyToRunHeader.CreateLayout(architecture);
+        ReadyToRunInfoLayout = MockReadyToRunInfo.CreateLayout(architecture, hashMapStride);
         EEJitManagerLayout = MockEEJitManager.CreateLayout(architecture);
         DynamicFunctionTableLayout = MockDynamicFunctionTable.CreateLayout(architecture);
         ModuleLayout = MockLoaderModule.CreateLayout(architecture);
@@ -897,52 +821,33 @@ internal sealed class MockExecutionManagerBuilder
     }
 
     public MockVirtualIPRangeSection AddVirtualIPRangeSection(
-        JittedCodeRange virtualIPRange,
+        JittedCodeRange jittedCodeRange,
         ulong jitManagerAddress,
         ulong r2rModuleAddress,
-        ulong next = 0,
-        bool registerAsHead = true)
+        ulong next = 0)
     {
-        MockMemorySpace.HeapFragment fragment = _allocator.Allocate((ulong)VirtualIPRangeSectionLayout.Size, "VirtualIPRangeSection");
-        MockVirtualIPRangeSection node = VirtualIPRangeSectionLayout.Create(fragment);
-        MockRangeSection rangeSection = RangeSectionLayout.Create(
-            fragment.Data.AsMemory(0, RangeSectionLayout.Size),
-            node.RangeSectionAddress);
-        rangeSection.RangeBegin = virtualIPRange.RangeStart;
-        rangeSection.RangeEndOpen = virtualIPRange.RangeEnd;
-        rangeSection.Flags = VirtualIPRangeSectionFlag;
+        MockMemorySpace.HeapFragment fragment = _rangeSectionMapAllocator.Allocate(
+            (ulong)VirtualIPRangeSectionLayout.Size,
+            "VirtualIPRangeSection");
+        MockVirtualIPRangeSection virtualIPRangeSection = VirtualIPRangeSectionLayout.Create(fragment);
+        MockRangeSection rangeSection = RangeSectionLayout.Create(fragment);
+        rangeSection.RangeBegin = jittedCodeRange.RangeStart;
+        rangeSection.RangeEndOpen = jittedCodeRange.RangeEnd;
         rangeSection.R2RModule = r2rModuleAddress;
         rangeSection.JitManager = jitManagerAddress;
-        node.Next = next;
-
-        if (registerAsHead)
-            SetVirtualIPRangeListHead(node.Address);
-
-        return node;
+        virtualIPRangeSection.Next = next;
+        return virtualIPRangeSection;
     }
 
-    public void SetVirtualIPRangeListHead(ulong head)
+    public void SetVirtualIPRangeList(ulong head)
     {
-        if (_virtualIPRangeListGlobalAddress == 0)
-        {
-            _virtualIPRangeListGlobalAddress = AddPointerGlobal(head, "VirtualIPRangeListGlobalPointer");
-            Globals =
-            [
-                .. Globals,
-                (nameof(Constants.Globals.VirtualIPRangeList), _virtualIPRangeListGlobalAddress),
-            ];
-            return;
-        }
-
-        Builder.TargetTestHelpers.WritePointer(
-            Builder.BorrowAddressRange(_virtualIPRangeListGlobalAddress, Builder.TargetTestHelpers.PointerSize),
-            head);
+        ulong listHeadGlobalAddress = AddPointerGlobal(head, "VirtualIPRangeListSlot");
+        Globals =
+        [
+            .. Globals,
+            (nameof(Constants.Globals.VirtualIPRangeList), listHeadGlobalAddress),
+        ];
     }
-
-    public MockRangeSection GetRangeSection(MockVirtualIPRangeSection node)
-        => RangeSectionLayout.Create(
-            node.Memory.Slice(0, RangeSectionLayout.Size),
-            node.RangeSectionAddress);
 
     public MockRangeSection AddRangeListRangeSection(JittedCodeRange jittedCodeRange, ulong jitManagerAddress, int rangeListType)
     {
@@ -1127,27 +1032,7 @@ internal sealed class MockExecutionManagerBuilder
 
     public MockReadyToRunInfo AddReadyToRunInfo(uint[] runtimeFunctions, uint[] hotColdMap)
     {
-        ulong runtimeFunctionsAddress;
-        uint runtimeFunctionCount;
-        if (_wasmRuntimeFunctionsAllocator is not null)
-        {
-            MockWasmRuntimeFunctions.Entry[] entries = new MockWasmRuntimeFunctions.Entry[runtimeFunctions.Length];
-            for (int i = 0; i < entries.Length; i++)
-            {
-                uint entry = runtimeFunctions[i];
-                entries[i] = entry == uint.MaxValue
-                    ? new(0, IsSkip: true)
-                    : new(entry & ~MockWasmRuntimeFunctions.FuncletFlag, IsFunclet: (entry & MockWasmRuntimeFunctions.FuncletFlag) != 0);
-            }
-
-            (runtimeFunctionsAddress, runtimeFunctionCount) =
-                MockWasmRuntimeFunctions.Add(Builder, _wasmRuntimeFunctionsAllocator, entries);
-        }
-        else
-        {
-            runtimeFunctionsAddress = _runtimeFunctions.AddRuntimeFunctions(runtimeFunctions);
-            runtimeFunctionCount = checked((uint)runtimeFunctions.Length);
-        }
+        ulong runtimeFunctionsAddress = _runtimeFunctions.AddRuntimeFunctions(runtimeFunctions);
         ulong hotColdMapAddress = 0;
         if (hotColdMap.Length > 0)
         {
@@ -1162,46 +1047,11 @@ internal sealed class MockExecutionManagerBuilder
 
         MockReadyToRunInfo readyToRunInfo = AllocateAndCreate(ReadyToRunInfoLayout, "ReadyToRunInfo");
         readyToRunInfo.CompositeInfo = readyToRunInfo.Address;
-        readyToRunInfo.NumRuntimeFunctions = runtimeFunctionCount;
+        readyToRunInfo.NumRuntimeFunctions = checked((uint)runtimeFunctions.Length);
         readyToRunInfo.RuntimeFunctions = runtimeFunctionsAddress;
-        if (readyToRunInfo.HasHotColdMap)
-        {
-            readyToRunInfo.NumHotColdMap = checked((uint)hotColdMap.Length);
-            readyToRunInfo.HotColdMap = hotColdMapAddress;
-        }
-        else if (hotColdMap.Length != 0)
-        {
-            throw new InvalidOperationException("Hot/cold code is not supported by this target.");
-        }
-        else
-        {
-            readyToRunInfo.GCInfoBase = MockWasmRuntimeFunctions.DefaultGCInfoBase;
-        }
+        readyToRunInfo.NumHotColdMap = checked((uint)hotColdMap.Length);
+        readyToRunInfo.HotColdMap = hotColdMapAddress;
         return readyToRunInfo;
-    }
-
-    public MockReadyToRunHeader AddReadyToRunHeader(ushort majorVersion, ushort minorVersion = 0)
-    {
-        MockReadyToRunHeader header = AllocateAndCreate(ReadyToRunHeaderLayout, "ReadyToRunHeader");
-        header.MajorVersion = majorVersion;
-        header.MinorVersion = minorVersion;
-        return header;
-    }
-
-    public void SetRuntimeFunctionUnwindData(MockReadyToRunInfo readyToRunInfo, uint index, uint unwindData)
-    {
-        if (_wasmRuntimeFunctionsAllocator is not null)
-        {
-            MockWasmRuntimeFunctions.SetUnwindData(Builder, readyToRunInfo.RuntimeFunctions, index, unwindData);
-            return;
-        }
-
-        ulong address = readyToRunInfo.RuntimeFunctions + (index * (uint)RuntimeFunctionLayout.Size);
-        Span<byte> runtimeFunction = Builder.BorrowAddressRange(address, RuntimeFunctionLayout.Size);
-        LayoutField unwindDataField = RuntimeFunctionLayout.GetField("UnwindData");
-        Builder.TargetTestHelpers.Write(
-            runtimeFunction.Slice(unwindDataField.Offset, sizeof(uint)),
-            unwindData);
     }
 
     public void SetDelayLoadMethodCallThunks(MockReadyToRunInfo readyToRunInfo, uint thunkRva, uint thunkSize)
@@ -1210,47 +1060,6 @@ internal sealed class MockExecutionManagerBuilder
         imageDataDir.VirtualAddress = thunkRva;
         imageDataDir.Size = thunkSize;
         readyToRunInfo.DelayLoadMethodCallThunks = imageDataDir.Address;
-    }
-
-    public void SetDebugInfoSection(MockReadyToRunInfo readyToRunInfo, uint rva, uint size)
-    {
-        MockImageDataDirectory directory = AllocateAndCreate(ImageDataDirectoryLayout, "DebugInfoSection");
-        directory.VirtualAddress = rva;
-        directory.Size = size;
-        readyToRunInfo.DebugInfoSection = directory.Address;
-    }
-
-    public (ulong NodesAddress, ulong FirstModule, ulong LastModule) AddVirtualIPRangeSectionArray(
-        int count, ulong rangeStart, uint rangeSize, ulong jitManager)
-    {
-        ArgumentOutOfRangeException.ThrowIfLessThan(count, 2);
-        MockMemorySpace.HeapFragment nodes = _allocator.Allocate(
-            checked((ulong)count * (ulong)VirtualIPRangeSectionLayout.Size), "VirtualIPRangeSections");
-        MockReadyToRunInfo firstInfo = AddReadyToRunInfo([0], []);
-        firstInfo.MinVirtualIP = rangeStart;
-        firstInfo.LoadedImageBase = 0x1000_0000;
-        MockLoaderModule firstModule = AddReadyToRunModule(firstInfo.Address);
-        MockReadyToRunInfo lastInfo = AddReadyToRunInfo([0], []);
-        lastInfo.MinVirtualIP = rangeStart + (ulong)(count - 1) * rangeSize;
-        lastInfo.LoadedImageBase = 0x2000_0000;
-        MockLoaderModule lastModule = AddReadyToRunModule(lastInfo.Address);
-        for (int i = 0; i < count; i++)
-        {
-            ulong nodeAddress = nodes.Address + (ulong)(i * VirtualIPRangeSectionLayout.Size);
-            Memory<byte> nodeMemory = nodes.Data.AsMemory(i * VirtualIPRangeSectionLayout.Size, VirtualIPRangeSectionLayout.Size);
-            MockVirtualIPRangeSection node = VirtualIPRangeSectionLayout.Create(nodeMemory, nodeAddress);
-            MockRangeSection range = RangeSectionLayout.Create(
-                nodeMemory.Slice(0, RangeSectionLayout.Size), node.RangeSectionAddress);
-            range.RangeBegin = rangeStart + (ulong)i * rangeSize;
-            range.RangeEndOpen = range.RangeBegin + rangeSize;
-            range.JitManager = jitManager;
-            // Only the head and tail are queried; unrelated ranges need no distinct module metadata.
-            range.R2RModule = i + 1 == count ? lastModule.Address : firstModule.Address;
-            range.Flags = VirtualIPRangeSectionFlag;
-            node.Next = i + 1 == count ? 0 : nodeAddress + (ulong)VirtualIPRangeSectionLayout.Size;
-        }
-        SetVirtualIPRangeListHead(nodes.Address);
-        return (nodes.Address, firstModule.Address, lastModule.Address);
     }
 
     public MockLoaderModule AddReadyToRunModule(ulong readyToRunInfoAddress)

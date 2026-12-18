@@ -69,9 +69,6 @@ internal sealed class CachingContractRegistry : ContractRegistry
         return true;
     }
 
-    public override bool TryGetContractVersion<TContract>([NotNullWhen(true)] out string? version)
-        => _tryGetContractVersion(TContract.Name, out version);
-
     public override bool TryValidate<TContract>([NotNullWhen(false)] out System.Exception? failureException)
     {
         failureException = null;
@@ -132,6 +129,15 @@ internal sealed class CachingContractRegistry : ContractRegistry
         foreach (IContract contract in _contracts.Values)
         {
             contract.Flush(scope);
+        }
+    }
+
+    public override void EvictCrossStopRange(ulong address, ulong size)
+    {
+        foreach (IContract contract in _contracts.Values)
+        {
+            if (contract is ICrossStopContract crossStop)
+                crossStop.EvictRange(address, size);
         }
     }
 }

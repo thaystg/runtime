@@ -6,7 +6,7 @@ using Microsoft.Diagnostics.DataContractReader.ExecutionManagerHelpers;
 
 namespace Microsoft.Diagnostics.DataContractReader.Contracts;
 
-public sealed class ExecutionManager_1 : IExecutionManager
+public sealed class ExecutionManager_1 : IExecutionManager, ICrossStopContract
 {
     private IExecutionManager _executionManagerCore;
 
@@ -21,8 +21,8 @@ public sealed class ExecutionManager_1 : IExecutionManager
     public TargetPointer GetStartAddress(CodeBlockHandle codeInfoHandle) => _executionManagerCore.GetStartAddress(codeInfoHandle);
     public TargetPointer GetFuncletStartAddress(CodeBlockHandle codeInfoHandle) => _executionManagerCore.GetFuncletStartAddress(codeInfoHandle);
     public void GetMethodRegionInfo(CodeBlockHandle codeInfoHandle, out uint hotSize, out TargetPointer coldStart, out uint coldSize) => _executionManagerCore.GetMethodRegionInfo(codeInfoHandle, out hotSize, out coldStart, out coldSize);
+    public TargetCodePointer GetInterpreterCodeFromPortableEntryPoint(TargetCodePointer entrypoint) => _executionManagerCore.GetInterpreterCodeFromPortableEntryPoint(entrypoint);
     public TargetPointer NonVirtualEntry2MethodDesc(TargetCodePointer entrypoint) => _executionManagerCore.NonVirtualEntry2MethodDesc(entrypoint);
-    public TargetCodePointer GetDiagnosticCodeStartFromEntryPoint(TargetCodePointer entryPoint) => _executionManagerCore.GetDiagnosticCodeStartFromEntryPoint(entryPoint);
     public bool IsFunclet(CodeBlockHandle codeInfoHandle) => _executionManagerCore.IsFunclet(codeInfoHandle);
     public bool IsFilterFunclet(CodeBlockHandle codeInfoHandle) => _executionManagerCore.IsFilterFunclet(codeInfoHandle);
     public TargetPointer GetUnwindInfo(CodeBlockHandle codeInfoHandle) => _executionManagerCore.GetUnwindInfo(codeInfoHandle);
@@ -39,4 +39,6 @@ public sealed class ExecutionManager_1 : IExecutionManager
     public CodeKind GetCodeKind(TargetCodePointer codeAddress) => _executionManagerCore.GetCodeKind(codeAddress);
     public TargetPointer FindReadyToRunModule(TargetPointer address) => _executionManagerCore.FindReadyToRunModule(address);
     public void Flush(FlushScope scope) => _executionManagerCore.Flush(scope);
+
+    void ICrossStopContract.EvictRange(ulong address, ulong size) => (_executionManagerCore as ICrossStopContract)?.EvictRange(address, size);
 }

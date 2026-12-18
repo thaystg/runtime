@@ -832,7 +832,7 @@ public sealed class DataTypeIndexTests
     }
 
     [Fact]
-    public void GeneratedTypeLayoutContractLookupIsNotAttributedToConsumer()
+    public void GeneratedLayoutSetContractLookupIsNotAttributedToConsumer()
     {
         const string source = """
             namespace Microsoft.Diagnostics.DataContractReader
@@ -856,7 +856,7 @@ public sealed class DataTypeIndexTests
             }
             namespace Microsoft.Diagnostics.DataContractReader.Generated
             {
-                public static class TypeLayout
+                public static class LayoutSet
                 {
                     public static void Resolve(
                         Microsoft.Diagnostics.DataContractReader.ContractRegistry registry)
@@ -881,7 +881,7 @@ public sealed class DataTypeIndexTests
                     public static Widget Create(
                         Microsoft.Diagnostics.DataContractReader.ContractRegistry registry)
                     {
-                        Microsoft.Diagnostics.DataContractReader.Generated.TypeLayout.Resolve(
+                        Microsoft.Diagnostics.DataContractReader.Generated.LayoutSet.Resolve(
                             registry);
                         return new Widget();
                     }

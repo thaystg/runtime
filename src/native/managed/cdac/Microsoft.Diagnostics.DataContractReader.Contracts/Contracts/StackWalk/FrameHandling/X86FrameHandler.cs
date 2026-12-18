@@ -9,8 +9,6 @@ namespace Microsoft.Diagnostics.DataContractReader.Contracts.StackWalkHelpers;
 
 internal class X86FrameHandler(Target target, ContextHolder<X86Context> contextHolder) : BaseFrameHandler(target, contextHolder), IPlatformFrameHandler
 {
-    internal const uint CallInstructionSize = 5;
-
     private readonly ContextHolder<X86Context> _context = contextHolder;
 
     public void HandleHijackFrame(HijackFrame frame)
@@ -32,102 +30,32 @@ internal class X86FrameHandler(Target target, ContextHolder<X86Context> contextH
         // x86: the base implementation skips the callee-popped argument byte count
         // (cbStackPop) that the runtime's TransitionFrame::UpdateRegDisplay_Impl adds
         // to CallerSP.
-        FrameType frameType = _frameHelpers.GetFrameType(
+        FrameHelpers frameHelpers = new(_target);
+        FrameType frameType = frameHelpers.GetFrameType(
             _target.ProcessedData.GetOrAdd<Frame>(framedMethodFrame.Address).Identifier);
 
-        GCRefMapDecoder decoder;
-        bool hasDecoder;
-        switch (frameType)
+        if (frameType == FrameType.PInvokeCalliFrame)
         {
-            case FrameType.PrestubMethodFrame:
-            case FrameType.CallCountingHelperFrame:
-                TargetPointer gcRefMap = _frameHelpers.GetGCRefMapForFrame(framedMethodFrame.Address);
-                if (gcRefMap != TargetPointer.Null)
-                {
-                    decoder = new(_target, gcRefMap);
-                    hasDecoder = true;
-                }
-                else
-                {
-                    hasDecoder = TryCreateSignatureGCRefMapDecoder(framedMethodFrame.MethodDescPtr, out decoder);
-                }
-                break;
-
-            case FrameType.ExternalMethodFrame:
-                ExternalMethodFrame externalFrame = _target.ProcessedData.GetOrAdd<ExternalMethodFrame>(framedMethodFrame.Address);
-                hasDecoder = TryCreateGCRefMapDecoder(externalFrame.Indirection, out decoder) ||
-                    TryCreateSignatureGCRefMapDecoder(framedMethodFrame.MethodDescPtr, out decoder);
-                break;
-
-            case FrameType.StubDispatchFrame:
-                StubDispatchFrame dispatchFrame = _target.ProcessedData.GetOrAdd<StubDispatchFrame>(framedMethodFrame.Address);
-                hasDecoder = TryCreateGCRefMapDecoder(dispatchFrame.Indirection, out decoder);
-                if (!hasDecoder)
-                {
-                    TargetPointer methodDescPtr = _frameHelpers.GetMethodDescPtr(framedMethodFrame.Address);
-                    if (methodDescPtr == TargetPointer.Null)
-                    {
-                        // Native uses the call instruction for unwinding failures during stub resolution.
-                        _context.Context.Eip -= CallInstructionSize;
-                    }
-                    else
-                    {
-                        TargetPointer dispatchMap = _frameHelpers.GetGCRefMapForFrame(framedMethodFrame.Address);
-                        if (dispatchMap != TargetPointer.Null)
-                        {
-                            decoder = new(_target, dispatchMap);
-                            hasDecoder = true;
-                        }
-                        else
-                        {
-                            hasDecoder = TryCreateSignatureGCRefMapDecoder(methodDescPtr, out decoder);
-                        }
-                    }
-                }
-                break;
-
-            case FrameType.PInvokeCalliFrame:
-                PInvokeCalliFrame frame = _target.ProcessedData.GetOrAdd<PInvokeCalliFrame>(framedMethodFrame.Address);
-                if (frame.VASigCookiePtr != TargetPointer.Null)
-                {
-                    VASigCookie cookie = _target.ProcessedData.GetOrAdd<VASigCookie>(frame.VASigCookiePtr);
-                    _context.Context.Esp += cookie.SizeOfArgs;
-                }
-                return;
-
-            default:
-                hasDecoder = TryCreateSignatureGCRefMapDecoder(framedMethodFrame.MethodDescPtr, out decoder);
-                break;
+            PInvokeCalliFrame frame = _target.ProcessedData.GetOrAdd<PInvokeCalliFrame>(framedMethodFrame.Address);
+            if (frame.VASigCookiePtr != TargetPointer.Null)
+            {
+                VASigCookie cookie = _target.ProcessedData.GetOrAdd<VASigCookie>(frame.VASigCookiePtr);
+                _context.Context.Esp += cookie.SizeOfArgs;
+            }
+            return;
         }
 
-        // ReadStackPop returns the count in pointer-size units (4 bytes on x86).
-        if (hasDecoder)
-            _context.Context.Esp += decoder.ReadStackPop() * (uint)_target.PointerSize;
-    }
+        if (framedMethodFrame.MethodDescPtr == TargetPointer.Null)
+            return;
 
-    private bool TryCreateSignatureGCRefMapDecoder(TargetPointer methodDescPtr, out GCRefMapDecoder decoder)
-    {
-        decoder = default;
-        if (methodDescPtr == TargetPointer.Null)
-            return false;
-
-        MethodDescHandle md = _target.Contracts.RuntimeTypeSystem.GetMethodDescHandle(methodDescPtr);
+        MethodDescHandle md = _target.Contracts.RuntimeTypeSystem.GetMethodDescHandle(framedMethodFrame.MethodDescPtr);
         if (!_target.Contracts.CallingConvention.TryComputeArgGCRefMapBlob(md, out byte[] blob) || blob.Length == 0)
-            return false;
+            return;
 
-        decoder = new(blob, legacyTokens: GCRefMapDecoder.UsesLegacyTokens(_target));
-        return true;
-    }
-
-    private bool TryCreateGCRefMapDecoder(TargetPointer indirection, out GCRefMapDecoder decoder)
-    {
-        decoder = default;
-        TargetPointer gcRefMap = _frameHelpers.FindGCRefMap(indirection);
-        if (gcRefMap == TargetPointer.Null)
-            return false;
-
-        decoder = new(_target, gcRefMap);
-        return true;
+        // ReadStackPop returns the count in pointer-size units (4 bytes on x86).
+        GCRefMapDecoder decoder = new(blob);
+        uint stackPopSlots = decoder.ReadStackPop();
+        _context.Context.Esp += stackPopSlots * (uint)_target.PointerSize;
     }
 
     public override void HandleTailCallFrame(TailCallFrame frame)

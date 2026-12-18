@@ -1,6 +1,8 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
+using System;
+
 namespace Microsoft.Diagnostics.DataContractReader.Contracts;
 
 internal readonly struct PlatformMetadata_1 : IPlatformMetadata
@@ -25,7 +27,4 @@ internal readonly struct PlatformMetadata_1 : IPlatformMetadata
     {
         return (CodePointerFlags)_cdacMetadata.CodePointerFlags;
     }
-
-    ulong IPlatformMetadata.GetPointerAuthenticationMask()
-        => _cdacMetadata.PointerAuthenticationMask ?? 0;
 }

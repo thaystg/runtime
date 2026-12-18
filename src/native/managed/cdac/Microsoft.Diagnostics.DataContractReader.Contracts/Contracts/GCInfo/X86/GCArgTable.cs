@@ -54,16 +54,12 @@ public class GCArgTable
 
             if (argOffs != 0)
             {
-                if (argOffs > argCnt)
-                    throw new BadImageFormatException($"X86 pop count {argOffs} exceeds stack depth {argCnt}.");
-                argCnt -= argOffs;
-                AddNewTransition(new GcTransitionPointer((int)curOffs, argOffs, argCnt, Action.POP, _header.EbpFrame));
+                AddNewTransition(new GcTransitionPointer((int)curOffs, argOffs, argCnt - argOffs, Action.POP, _header.EbpFrame));
             }
         }
         else
         {
-            argCnt = checked(argOffs + 1);
-            AddNewTransition(new GcTransitionPointer((int)curOffs, argOffs, argCnt, Action.PUSH, _header.EbpFrame, isThis, iptr));
+            AddNewTransition(new GcTransitionPointer((int)curOffs, argOffs, argOffs + 1, Action.PUSH, _header.EbpFrame, isThis, iptr));
             isThis = false;
             iptr = false;
         }
@@ -153,8 +149,8 @@ public class GCArgTable
                     // non-ptr arg push
 
                     curOffs += (val & 0x07);
-                    argCnt = checked(argCnt + 1);
-                    AddNewTransition(new GcTransitionPointer((int)curOffs, argCnt - 1, argCnt, Action.PUSH, _header.EbpFrame, false, false, false));
+                    argCnt++;
+                    AddNewTransition(new GcTransitionPointer((int)curOffs, argOffs, argCnt, Action.PUSH, _header.EbpFrame, false, false, false));
                 }
 
                 continue;
@@ -362,11 +358,7 @@ public class GCArgTable
             for (int i = 0; i < callPndTabCnt; i++)
             {
                 uint pndOffs = _target.GCDecodeUnsigned(ref offset);
-                // The low two bits are flags, not part of the offset; only bit 0 (interior) is valid.
-                uint lowBits = pndOffs & 3u;
-                if (lowBits > 1)
-                    throw new BadImageFormatException($"Invalid X86 pending argument flags {lowBits}.");
-                transition.PtrArgs.Add(new GcTransitionCall.PtrArg(pndOffs & ~3u, lowBits));
+                transition.PtrArgs.Add(new GcTransitionCall.PtrArg(pndOffs, 0));
             }
         }
         else

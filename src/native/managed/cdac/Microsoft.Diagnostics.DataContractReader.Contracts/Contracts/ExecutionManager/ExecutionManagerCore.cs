@@ -10,28 +10,34 @@ using Microsoft.Diagnostics.DataContractReader.Data;
 
 namespace Microsoft.Diagnostics.DataContractReader.Contracts;
 
-internal sealed partial class ExecutionManagerCore<T> : IExecutionManager
+internal sealed partial class ExecutionManagerCore<T> : IExecutionManager, ICrossStopContract
     where T : INibbleMap
 {
     internal readonly Target _target;
 
     // maps CodeBlockHandle.Address (which is the CodeHeaderAddress) to the CodeBlock
     private readonly Dictionary<TargetPointer, CodeBlock> _codeInfos = new();
-    private readonly Dictionary<TargetCodePointer, RangeSection> _rangeSections = new();
     private readonly TargetPointer _topRangeSectionMapAddress;
     private readonly ExecutionManagerHelpers.RangeSectionMap _rangeSectionMapLookup;
     private readonly EEJitManager _eeJitManager;
     private readonly ReadyToRunJitManager _r2rJitManager;
     private readonly InterpreterJitManager _interpreterJitManager;
     private readonly CachedValue<TargetPointer> _thePreStub;
-    private readonly TargetPointer _virtualIPRangeListAddress;
-    private WasmFunctionTableIndexLookup? _wasmFunctionTableIndexLookup;
 
-    // Mirrors PortableEntryPoint::kPrefersInterpreterEntryPoint in src/coreclr/vm/precode_portable.hpp.
-    private const int PortableEntryPointPrefersInterpreterEntryPoint = 0x4;
+    // Cross-stop cache only (CrossStopCache.Enabled): range sections found by earlier lookups (positive results only;
+    // a miss always walks the map), and the stop in which each kept code info was last checked.
+    private readonly List<KeptRange> _keptRanges = [];
+    private readonly Dictionary<TargetPointer, int> _codeInfoEpochs = new();
 
-    // Mirrors INTERPRETER_CODE_POISON in src/coreclr/vm/method.hpp.
-    private const ulong InterpreterCodePoison = 1;
+    private sealed class KeptRange(Data.RangeSection data, int epoch)
+    {
+        public Data.RangeSection Data { get; } = data;
+        public int Epoch { get; set; } = epoch;
+        public bool Contains(ulong address) => Data.RangeBegin.Value <= address && address < Data.RangeEndOpen.Value;
+    }
+
+    private Data.RangeSectionMap _topRangeSectionMap
+        => _target.ProcessedData.GetOrAdd<Data.RangeSectionMap>(_topRangeSectionMapAddress);
 
     public ExecutionManagerCore(Target target, TargetPointer topRangeSectionMapAddress)
     {
@@ -45,16 +51,83 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager
         _thePreStub = new(() => target.TryReadGlobalPointer(Constants.Globals.ThePreStub, out TargetPointer? thePreStubPtr)
             ? target.ReadPointer(thePreStubPtr.Value)
             : TargetPointer.Null);
-        _virtualIPRangeListAddress = _target.TryReadGlobalPointer(Constants.Globals.VirtualIPRangeList, out TargetPointer? virtualIPRangeListAddress)
-            ? virtualIPRangeListAddress.Value
-            : TargetPointer.Null;
     }
 
     public void Flush(FlushScope scope)
     {
+        if (scope == FlushScope.ForwardExecution && CrossStopCache.Enabled)
+        {
+            // Published code, its headers and its range sections do not change while the target runs.
+            CrossStopCache.RecordKept("em.codeInfos", _codeInfos.Count);
+            CrossStopCache.RecordKept("em.ranges", _keptRanges.Count);
+            return;
+        }
+
         _thePreStub.Clear();
         _codeInfos.Clear();
-        _rangeSections.Clear();
+        _keptRanges.Clear();
+        _codeInfoEpochs.Clear();
+    }
+
+    public void EvictRange(ulong address, ulong size)
+    {
+        ulong end = address + Math.Max(size, 1);
+        ulong rangeSectionSize = _target.GetTypeInfo(DataType.RangeSection).Size ?? (ulong)(8 * _target.PointerSize);
+        _keptRanges.RemoveAll(range => range.Data.Address.Value < end && address < range.Data.Address.Value + rangeSectionSize);
+
+        // Code infos are keyed by code address; drop those inside the written range.
+        List<TargetPointer> evict = [];
+        foreach (TargetPointer key in _codeInfos.Keys)
+        {
+            if (address <= key.Value && key.Value < end)
+                evict.Add(key);
+        }
+
+        foreach (TargetPointer key in evict)
+        {
+            _codeInfos.Remove(key);
+            _codeInfoEpochs.Remove(key);
+        }
+    }
+
+    private RangeSection FindRange(TargetCodePointer address)
+    {
+        if (!CrossStopCache.Enabled)
+            return RangeSection.Find(_target, _topRangeSectionMap, _rangeSectionMapLookup, address);
+
+        int epoch = _target.ProcessedData.Epoch;
+        foreach (KeptRange kept in _keptRanges)
+        {
+            if (!kept.Contains(address.Value))
+                continue;
+
+            if (CrossStopCache.Verify && kept.Epoch != epoch)
+            {
+                kept.Epoch = epoch;
+                string? previous = CrossStopCache.EnterPhase("verify");
+                RangeSection fresh;
+                try
+                {
+                    fresh = RangeSection.Find(_target, _topRangeSectionMap, _rangeSectionMapLookup, address);
+                }
+                finally
+                {
+                    CrossStopCache.ExitPhase(previous);
+                }
+
+                TargetPointer freshAddress = fresh.Data?.Address ?? TargetPointer.Null;
+                CrossStopCache.RecordVerify(epoch, "contract", "em.range", address.Value, "RangeSection", 0,
+                    $"0x{kept.Data.Address.Value:x}", $"0x{freshAddress.Value:x}", freshAddress == kept.Data.Address);
+            }
+
+            return new RangeSection(kept.Data);
+        }
+
+        RangeSection range = RangeSection.Find(_target, _topRangeSectionMap, _rangeSectionMapLookup, address);
+        if (range.Data is not null)
+            _keptRanges.Add(new KeptRange(range.Data, epoch));
+
+        return range;
     }
 
     // Note, because of RelativeOffset, this code info is per code pointer, not per method
@@ -64,14 +137,12 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager
         public TargetPointer MethodDescAddress { get; }
         public TargetPointer JitManagerAddress { get; }
         public TargetNUInt RelativeOffset { get; }
-        public RangeSection RangeSection { get; }
-        public CodeBlock(TargetPointer startAddress, TargetPointer methodDesc, TargetNUInt relativeOffset, RangeSection rangeSection)
+        public CodeBlock(TargetPointer startAddress, TargetPointer methodDesc, TargetNUInt relativeOffset, TargetPointer jitManagerAddress)
         {
             StartAddress = startAddress;
             MethodDescAddress = methodDesc;
             RelativeOffset = relativeOffset;
-            JitManagerAddress = rangeSection.Data!.JitManager;
-            RangeSection = rangeSection;
+            JitManagerAddress = jitManagerAddress;
         }
 
         public bool Valid => JitManagerAddress != TargetPointer.Null;
@@ -83,7 +154,6 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager
         CodeHeap = 0x02,
         RangeList = 0x04,
         Interpreter = 0x08,
-        VirtualIP = 0x10,
     }
 
     // Mirrors the native CodeHeap::CodeHeapType enum in codeman.h.
@@ -160,7 +230,6 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager
         internal bool IsRangeList => HasFlags(RangeSectionFlags.RangeList);
         internal bool IsCodeHeap => HasFlags(RangeSectionFlags.CodeHeap);
         internal bool IsInterpreter => HasFlags(RangeSectionFlags.Interpreter);
-        internal bool IsVirtualIP => HasFlags(RangeSectionFlags.VirtualIP);
 
         internal bool HasR2RModule => Data!.R2RModule != TargetPointer.Null;
 
@@ -170,17 +239,33 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager
             return codeHeaderIndirect.Value <= stubCodeBlockLast;
         }
 
-        internal static RangeSection Find(
-            Target target,
-            TargetPointer topRangeSectionMapAddress,
-            ExecutionManagerHelpers.RangeSectionMap rangeSectionLookup,
-            TargetPointer virtualIPRangeListAddress,
-            TargetCodePointer jittedCodeAddress)
+        internal static RangeSection Find(Target target, Data.RangeSectionMap topRangeSectionMap, ExecutionManagerHelpers.RangeSectionMap rangeSectionLookup, TargetCodePointer jittedCodeAddress)
         {
-            if (IsVirtualIPAddress(target, jittedCodeAddress))
-                return FindVirtualIPRangeSection(target, virtualIPRangeListAddress, jittedCodeAddress);
+            if (IsWasmVirtualIP(target, jittedCodeAddress))
+            {
+                if (!target.TryReadGlobalPointer(Constants.Globals.VirtualIPRangeList, out TargetPointer? listHeadSlot))
+                    return new RangeSection();
 
-            Data.RangeSectionMap topRangeSectionMap = target.ProcessedData.GetOrAdd<Data.RangeSectionMap>(topRangeSectionMapAddress);
+                TargetPointer current = target.ReadPointer(listHeadSlot.Value);
+                while (current != TargetPointer.Null)
+                {
+                    Data.RangeSection virtualRange = target.ProcessedData.GetOrAdd<Data.RangeSection>(current);
+                    if (virtualRange.RangeBegin.Value <= jittedCodeAddress.Value &&
+                        jittedCodeAddress.Value < virtualRange.RangeEndOpen.Value)
+                    {
+                        return virtualRange.NextForDelete == TargetPointer.Null
+                            ? new RangeSection(virtualRange)
+                            : new RangeSection();
+                    }
+
+                    Data.VirtualIPRangeSection virtualIPRangeSection =
+                        target.ProcessedData.GetOrAdd<Data.VirtualIPRangeSection>(current);
+                    current = virtualIPRangeSection.Next;
+                }
+
+                return new RangeSection();
+            }
+
             TargetPointer rangeSectionFragmentPtr = rangeSectionLookup.FindFragment(target, topRangeSectionMap, jittedCodeAddress);
             // The lowest level of the range section map covers a large address space which may contain multiple small fragments.
             // Iterate over them to find the one that contains the jitted code address.
@@ -206,94 +291,16 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager
             return new RangeSection(rangeSection);
         }
 
-        private static RangeSection FindVirtualIPRangeSection(
-            Target target,
-            TargetPointer virtualIPRangeListAddress,
-            TargetCodePointer virtualIP)
-        {
-            // Reader resource budget, not a limit imposed by native range registration.
-            const int MaxVirtualIPRangeNodes = 65_536;
-
-            if (virtualIPRangeListAddress == TargetPointer.Null)
-                return new RangeSection();
-
-            try
-            {
-                TargetPointer current = target.ReadPointer(virtualIPRangeListAddress);
-                HashSet<TargetPointer> visited = new();
-                Data.RangeSection? matchingRange = null;
-                while (current != TargetPointer.Null)
-                {
-                    if (visited.Count == MaxVirtualIPRangeNodes || !visited.Add(current))
-                        return new RangeSection();
-
-                    Data.VirtualIPRangeSection node = target.ProcessedData.GetOrAdd<Data.VirtualIPRangeSection>(current);
-                    Data.RangeSection range = target.ProcessedData.GetOrAdd<Data.RangeSection>(node.RangeSection);
-                    if (range.RangeBegin >= range.RangeEndOpen
-                        || range.R2RModule == TargetPointer.Null
-                        || range.JitManager == TargetPointer.Null
-                        || range.NextForDelete != TargetPointer.Null
-                        || (range.Flags & (int)RangeSectionFlags.VirtualIP) == 0)
-                    {
-                        return new RangeSection();
-                    }
-
-                    if (range.RangeBegin <= virtualIP.Value && virtualIP.Value < range.RangeEndOpen)
-                    {
-                        if (matchingRange is not null)
-                            return new RangeSection();
-
-                        // Registration publishes the node before setting MinVirtualIP. Only
-                        // the candidate module must be initialized for this lookup to succeed.
-                        Data.Module module = target.ProcessedData.GetOrAdd<Data.Module>(range.R2RModule);
-                        if (module.ReadyToRunInfo == TargetPointer.Null)
-                            return new RangeSection();
-
-                        Data.ReadyToRunInfo r2rInfo = target.ProcessedData.GetOrAdd<Data.ReadyToRunInfo>(module.ReadyToRunInfo);
-                        if (r2rInfo.MinVirtualIP is not TargetPointer minVirtualIP
-                            || minVirtualIP != range.RangeBegin
-                            || r2rInfo.LoadedImageBase == TargetPointer.Null)
-                        {
-                            return new RangeSection();
-                        }
-
-                        matchingRange = range;
-                    }
-
-                    current = node.Next;
-                }
-
-                return matchingRange is null ? new RangeSection() : new RangeSection(matchingRange);
-            }
-            catch (VirtualReadException)
-            {
-                return new RangeSection();
-            }
-        }
-
-        private static bool IsVirtualIPAddress(Target target, TargetCodePointer codeAddress)
+        private static bool IsWasmVirtualIP(Target target, TargetCodePointer codePointer)
         {
             if (target.Contracts.RuntimeInfo.GetTargetArchitecture() != RuntimeInfoArchitecture.Wasm)
                 return false;
 
             ulong mask = target.PointerSize == sizeof(uint)
-                ? 0x80000001u
-                : 0x8000000000000001ul;
-            return (codeAddress.Value & mask) == mask;
+                ? 0x80000001
+                : 0x8000000000000001;
+            return (codePointer.Value & mask) == mask;
         }
-    }
-
-    private RangeSection FindRangeSection(TargetCodePointer ip)
-    {
-        if (_rangeSections.TryGetValue(ip, out RangeSection? range))
-            return range;
-
-        range = RangeSection.Find(_target, _topRangeSectionMapAddress, _rangeSectionMapLookup, _virtualIPRangeListAddress, ip);
-        // Virtual-IP lookup also returns an empty range for unreadable memory. Allow those lookups to retry.
-        if (range.Data is not null)
-            _rangeSections.Add(ip, range);
-
-        return range;
     }
 
     private JitManager? GetJitManager(RangeSection rangeSection)
@@ -318,7 +325,7 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager
 
     private CodeBlock? GetCodeBlock(TargetCodePointer jittedCodeAddress)
     {
-        RangeSection range = FindRangeSection(jittedCodeAddress);
+        RangeSection range = FindRange(jittedCodeAddress);
         if (range.Data == null)
         {
             return null;
@@ -336,8 +343,21 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager
     CodeBlockHandle? IExecutionManager.GetCodeBlockHandle(TargetCodePointer ip)
     {
         TargetPointer key = ip.AsTargetPointer; // FIXME: thumb bit. It's harmless (we potentialy have 2 cache entries per IP), but we should fix it
-        if (_codeInfos.ContainsKey(key))
+        if (_codeInfos.TryGetValue(key, out CodeBlock? cached))
         {
+            if (CrossStopCache.Verify)
+            {
+                string? previous = CrossStopCache.EnterPhase("verify");
+                try
+                {
+                    VerifyKeptCodeInfo(key, ip, cached);
+                }
+                finally
+                {
+                    CrossStopCache.ExitPhase(previous);
+                }
+            }
+
             return new CodeBlockHandle(key);
         }
         CodeBlock? info = GetCodeBlock(ip);
@@ -346,7 +366,26 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager
             return null;
         }
         _codeInfos.TryAdd(key, info);
+        if (CrossStopCache.Enabled)
+            _codeInfoEpochs[key] = _target.ProcessedData.Epoch;
+
         return new CodeBlockHandle(key);
+    }
+
+    private void VerifyKeptCodeInfo(TargetPointer key, TargetCodePointer ip, CodeBlock cached)
+    {
+        int epoch = _target.ProcessedData.Epoch;
+        if (!_codeInfoEpochs.TryGetValue(key, out int checkedEpoch) || checkedEpoch == epoch)
+            return;
+
+        _codeInfoEpochs[key] = epoch;
+        CodeBlock? fresh = GetCodeBlock(ip);
+        string Describe(CodeBlock? block) => block is null
+            ? "none"
+            : $"start=0x{block.StartAddress.Value:x},md=0x{block.MethodDescAddress.Value:x},offset=0x{block.RelativeOffset.Value:x},jm=0x{block.JitManagerAddress.Value:x}";
+        string keptText = Describe(cached);
+        string freshText = Describe(fresh);
+        CrossStopCache.RecordVerify(epoch, "contract", "em.codeInfo", key.Value, "CodeBlock", 0, keptText, freshText, keptText == freshText);
     }
 
     TargetPointer IExecutionManager.GetMethodDesc(CodeBlockHandle codeInfoHandle)
@@ -372,22 +411,18 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager
             throw new InvalidOperationException("Unable to get runtime function address");
 
         JitManager? jitManager = GetJitManager(range);
-        if (jitManager is InterpreterJitManager)
-            return GetInterpreterFuncletStartAddress(codeInfoHandle);
-
         TargetPointer runtimeFunctionPtr = jitManager?.GetUnwindInfo(range, codeInfoHandle.Address.Value) ?? TargetPointer.Null;
 
         if (runtimeFunctionPtr == TargetPointer.Null)
             throw new InvalidOperationException("Unable to get runtime function address");
 
+        Data.RuntimeFunction runtimeFunction = _target.ProcessedData.GetOrAdd<Data.RuntimeFunction>(runtimeFunctionPtr);
+
         // TODO(cdac): EXCEPTION_DATA_SUPPORTS_FUNCTION_FRAGMENTS, implement iterating over fragments until finding
         // non-fragment RuntimeFunction
 
-        uint beginAddress = range.IsVirtualIP
-            ? _target.ProcessedData.GetOrAdd<Data.WasmRuntimeFunction>(runtimeFunctionPtr).BeginAddress
-            : _target.ProcessedData.GetOrAdd<Data.RuntimeFunction>(runtimeFunctionPtr).BeginAddress;
         return CodePointerUtils.AddressFromCodePointer(
-            new TargetCodePointer(range.Data.RangeBegin + beginAddress), _target);
+            new TargetCodePointer(range.Data.RangeBegin + runtimeFunction.BeginAddress), _target);
     }
 
     void IExecutionManager.GetMethodRegionInfo(CodeBlockHandle codeInfoHandle, out uint hotSize, out TargetPointer coldStart, out uint coldSize)
@@ -405,6 +440,26 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager
         jitManager?.GetMethodRegionInfo(range, codeInfoHandle.Address.Value, out hotSize, out coldStart, out coldSize);
     }
 
+    TargetCodePointer IExecutionManager.GetInterpreterCodeFromPortableEntryPoint(TargetCodePointer entrypoint)
+    {
+        if (!_target.Contracts.FeatureFlags.IsEnabled(RuntimeFeature.PortableEntrypoints))
+            return entrypoint;
+
+        try
+        {
+            Data.PortableEntryPoint portableEntryPoint =
+                _target.ProcessedData.GetOrAdd<Data.PortableEntryPoint>(
+                    entrypoint.AsTargetPointer);
+            return portableEntryPoint.InterpreterData == TargetPointer.Null
+                ? entrypoint
+                : new TargetCodePointer(portableEntryPoint.InterpreterData);
+        }
+        catch (VirtualReadException)
+        {
+            return entrypoint;
+        }
+    }
+
     TargetPointer IExecutionManager.NonVirtualEntry2MethodDesc(TargetCodePointer entrypoint)
     {
         if (_target.Contracts.FeatureFlags.IsEnabled(RuntimeFeature.PortableEntrypoints))
@@ -412,7 +467,7 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager
             Data.PortableEntryPoint portableEntryPoint = _target.ProcessedData.GetOrAdd<Data.PortableEntryPoint>(entrypoint.AsTargetPointer);
             return portableEntryPoint.MethodDesc;
         }
-        RangeSection range = FindRangeSection(entrypoint);
+        RangeSection range = FindRange(entrypoint);
         if (range.Data == null)
             return TargetPointer.Null;
         if (range.IsRangeList)
@@ -443,88 +498,14 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager
         return TargetPointer.Null;
     }
 
-    TargetCodePointer IExecutionManager.GetDiagnosticCodeStartFromEntryPoint(TargetCodePointer entryPoint)
-    {
-        if (entryPoint == TargetCodePointer.Null)
-            return entryPoint;
-
-        if (!_target.Contracts.FeatureFlags.IsEnabled(RuntimeFeature.PortableEntrypoints))
-            return _target.Contracts.PrecodeStubs.GetInterpreterCodeFromInterpreterPrecodeIfPresent(entryPoint);
-
-        try
-        {
-            return GetDiagnosticCodeStartFromPortableEntryPoint(entryPoint);
-        }
-        catch (VirtualReadException)
-        {
-            return entryPoint;
-        }
-    }
-
-    // Mirrors the FEATURE_PORTABLE_ENTRYPOINTS paths of GetInterpreterCodeFromEntryPointIfPresent and
-    // GetDiagnosticCodeStartFromEntryPoint in src/coreclr/vm/precode.cpp.
-    private TargetCodePointer GetDiagnosticCodeStartFromPortableEntryPoint(TargetCodePointer entryPoint)
-    {
-        // An address in a code range (including a Wasm R2R virtual IP) is already a code start.
-        RangeSection range = FindRangeSection(entryPoint);
-        if (range.Data != null)
-            return entryPoint;
-
-        Data.PortableEntryPoint portableEntryPoint = _target.ProcessedData.GetOrAdd<Data.PortableEntryPoint>(entryPoint.AsTargetPointer);
-        if (portableEntryPoint.MethodDesc == TargetPointer.Null)
-            return entryPoint;
-
-        Data.MethodDesc methodDesc = _target.ProcessedData.GetOrAdd<Data.MethodDesc>(portableEntryPoint.MethodDesc);
-        if (methodDesc.InterpreterCode is TargetPointer interpreterCode
-            && interpreterCode != TargetPointer.Null
-            && interpreterCode.Value != InterpreterCodePoison)
-        {
-            return new TargetCodePointer(interpreterCode);
-        }
-
-        // Native R2R portable entry points store a Wasm function-table index rather than an address
-        // registered with the ExecutionManager. Map it to the corresponding synthetic virtual IP. As in
-        // native code, this applies only to the method's own portable entry point, which is currently
-        // its temporary entry point.
-        if (portableEntryPoint.ActualCode == TargetPointer.Null
-            || (portableEntryPoint.Flags & PortableEntryPointPrefersInterpreterEntryPoint) != 0
-            || methodDesc.CodeData == TargetPointer.Null
-            || _target.ProcessedData.GetOrAdd<Data.MethodDescCodeData>(methodDesc.CodeData).TemporaryEntryPoint != entryPoint)
-        {
-            return entryPoint;
-        }
-
-        _wasmFunctionTableIndexLookup ??= new WasmFunctionTableIndexLookup(_target);
-        uint functionTableIndex = (uint)portableEntryPoint.ActualCode.Value;
-        return _wasmFunctionTableIndexLookup.TryGetVirtualIPBase(functionTableIndex, out ulong virtualIP)
-            ? new TargetCodePointer(virtualIP)
-            : entryPoint;
-    }
-
     bool IExecutionManager.IsFunclet(CodeBlockHandle codeInfoHandle)
     {
+        // Interpreter code has no native unwind info and therefore no funclets.
         TargetPointer startAddress = ((IExecutionManager)this).GetStartAddress(codeInfoHandle);
+        if (((IExecutionManager)this).GetCodeKind(new TargetCodePointer(startAddress.Value)) == CodeKind.Interpreter)
+            return false;
+
         return startAddress != ((IExecutionManager)this).GetFuncletStartAddress(codeInfoHandle);
-    }
-
-    // Mirrors InterpreterJitManager::GetFuncletStartAddress (codeman.cpp): interpreted funclets are not separate
-    // code regions, so the funclet containing an IP is the handler (or filter) range of the EH clause it falls in.
-    private TargetPointer GetInterpreterFuncletStartAddress(CodeBlockHandle codeInfoHandle)
-    {
-        IExecutionManager eman = this;
-        TargetPointer methodStart = eman.GetStartAddress(codeInfoHandle);
-        ulong relOffset = eman.GetRelativeOffset(codeInfoHandle).Value;
-        foreach (ExceptionClauseInfo clause in eman.GetExceptionClauses(codeInfoHandle))
-        {
-            if (clause.HandlerStartPC <= relOffset && relOffset < clause.HandlerEndPC)
-                return methodStart + clause.HandlerStartPC;
-
-            // A filter funclet is stored right before its handler funclet (ECMA-335).
-            if (clause.FilterOffset is uint filterOffset && filterOffset <= relOffset && relOffset < clause.HandlerStartPC)
-                return methodStart + filterOffset;
-        }
-
-        return methodStart;
     }
 
     bool IExecutionManager.IsFilterFunclet(CodeBlockHandle codeInfoHandle)
@@ -543,25 +524,8 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager
         List<ExceptionClauseInfo> clauses = eman.GetExceptionClauses(codeInfoHandle);
         foreach (ExceptionClauseInfo clause in clauses)
         {
-            if (clause.ClauseType != ExceptionClauseInfo.ExceptionClauseFlags.Filter
-                || clause.FilterOffset is not uint filterOffset)
-            {
-                continue;
-            }
-
-            if (_target.Contracts.RuntimeInfo.GetTargetArchitecture() == RuntimeInfoArchitecture.Wasm)
-            {
-                TargetCodePointer filterAddress = new(info.StartAddress.Value + filterOffset);
-                if (eman.GetCodeBlockHandle(filterAddress) is CodeBlockHandle filterCodeInfoHandle
-                    && eman.GetFuncletStartAddress(filterCodeInfoHandle) == funcletStartAddress)
-                {
-                    return true;
-                }
-            }
-            else if (filterOffset == funcletStartOffset)
-            {
+            if (clause.ClauseType == ExceptionClauseInfo.ExceptionClauseFlags.Filter && clause.FilterOffset == funcletStartOffset)
                 return true;
-            }
         }
 
         return false;
@@ -583,15 +547,6 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager
         RangeSection range = RangeSectionFromCodeBlockHandle(codeInfoHandle);
         if (range.Data == null)
             throw new InvalidOperationException($"{nameof(RangeSection)} not found for {codeInfoHandle.Address}");
-
-        // Virtual IP ranges are only used for WebAssembly ReadyToRun code. Their unwind data offsets
-        // are relative to the ReadyToRun GC-info base rather than to the start of the range.
-        if (range.IsVirtualIP)
-        {
-            Data.Module module = _target.ProcessedData.GetOrAdd<Data.Module>(range.Data.R2RModule);
-            Data.ReadyToRunInfo r2rInfo = _target.ProcessedData.GetOrAdd<Data.ReadyToRunInfo>(module.ReadyToRunInfo);
-            return r2rInfo.GetWasmGCInfoBase();
-        }
 
         return range.Data.RangeBegin;
     }
@@ -635,6 +590,9 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager
         if (eman.GetCodeBlockHandle(instructionPointer) is not CodeBlockHandle cbh)
             return false; // not managed code
 
+        if (eman.GetCodeKind(instructionPointer) == CodeKind.Interpreter)
+            return true;
+
         TargetNUInt relativeOffset = eman.GetRelativeOffset(cbh);
         eman.GetGCInfo(cbh, out TargetPointer gcInfoAddr, out uint gcVersion);
         IGCInfoHandle handle = _target.Contracts.GCInfo.DecodePlatformSpecificGCInfo(gcInfoAddr, gcVersion);
@@ -667,7 +625,7 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager
         // The R2R range section covers the entire PE image (code + data), so this
         // works for import section addresses used by FindGCRefMap.
         TargetCodePointer codeAddr = CodePointerUtils.CodePointerFromAddress(address, _target);
-        RangeSection range = FindRangeSection(codeAddr);
+        RangeSection range = FindRange(codeAddr);
         if (range.Data is null)
             return TargetPointer.Null;
 
@@ -790,7 +748,8 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager
         if (!_codeInfos.TryGetValue(codeInfoHandle.Address, out CodeBlock? info))
             throw new InvalidOperationException($"{nameof(CodeBlock)} not found for {codeInfoHandle.Address}");
 
-        return info.RangeSection;
+        RangeSection range = FindRange(codeInfoHandle.Address.Value);
+        return range;
     }
 
     private static ExceptionClauseInfo.ExceptionClauseFlags GetExceptionClauseFlags(uint flags)
@@ -916,7 +875,7 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager
 
     public CodeKind GetCodeKind(TargetCodePointer codeAddress)
     {
-        RangeSection range = FindRangeSection(codeAddress);
+        RangeSection range = FindRange(codeAddress);
         if (range.Data == null)
         {
             TargetPointer address = new(codeAddress.Value);

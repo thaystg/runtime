@@ -18,10 +18,6 @@ public abstract class ContractRegistry
     /// </summary>
     public virtual IException Exception => GetContract<IException>();
     /// <summary>
-    /// Gets an instance of the ExternalMemoryHandles contract for the target.
-    /// </summary>
-    public virtual IExternalMemoryHandles ExternalMemoryHandles => GetContract<IExternalMemoryHandles>();
-    /// <summary>
     /// Gets an instance of the Loader contract for the target.
     /// </summary>
     public virtual ILoader Loader => GetContract<ILoader>();
@@ -184,14 +180,6 @@ public abstract class ContractRegistry
     }
 
     /// <summary>
-    /// Gets the target-advertised version of a contract without instantiating or validating its implementation.
-    /// </summary>
-    /// <typeparam name="TContract">The contract whose version to retrieve.</typeparam>
-    /// <param name="version">The target-advertised version, or <see langword="null"/> if the contract is absent.</param>
-    /// <returns><see langword="true"/> if the target advertises the contract; otherwise, <see langword="false"/>.</returns>
-    public abstract bool TryGetContractVersion<TContract>([NotNullWhen(true)] out string? version) where TContract : IContract;
-
-    /// <summary>
     /// Determines whether this cDAC can provide the requested contract for the target. Implementations
     /// should resolve the target-advertised version against the registered implementations only, without
     /// instantiating the contract, so that validation performs no target memory reads (safe on partial or
@@ -235,4 +223,12 @@ public abstract class ContractRegistry
     /// (e.g. on resume) or as part of a stress-harness re-read of live target state.
     /// </summary>
     public abstract void Flush(FlushScope scope);
+
+    /// <summary>
+    /// Drops cross-stop cached results that may depend on target memory in [address, address + size).
+    /// Only called when <see cref="CrossStopCache.Enabled"/> is set.
+    /// </summary>
+    public virtual void EvictCrossStopRange(ulong address, ulong size)
+    {
+    }
 }

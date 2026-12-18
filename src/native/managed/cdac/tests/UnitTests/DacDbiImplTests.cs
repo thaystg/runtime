@@ -29,110 +29,6 @@ public unsafe class DacDbiImplTests
     private const uint DebuggerIgnorePdbsPriv = 0x00008000;
     private const ulong CorDBDefaultEnCFunctionVersion = 1;
 
-    [Theory]
-    [MemberData(nameof(RuntimeProductVersions))]
-    public void GetRuntimeVersion_ReportsTargetProductVersion(MockTarget.Architecture arch, string productVersion)
-    {
-        Target target = RuntimeInfoTests.CreateTarget(arch, [(Constants.Globals.RuntimeProductVersionString, productVersion)]);
-        DacDbiImpl dacDbi = new(target, legacyObj: null, new());
-        COR_VERSION version = new() { dwMajor = uint.MaxValue, dwMinor = uint.MaxValue, dwBuild = uint.MaxValue, dwSubBuild = uint.MaxValue };
-
-        int hr = dacDbi.GetRuntimeVersion(&version);
-
-        Assert.Equal(System.HResults.S_OK, hr);
-        Assert.Equal(42u, version.dwMajor);
-        Assert.Equal(7u, version.dwMinor);
-        Assert.Equal(19u, version.dwBuild);
-        Assert.Equal(0u, version.dwSubBuild);
-    }
-
-    public static IEnumerable<object[]> RuntimeProductVersions()
-    {
-        foreach (object[] architecture in new MockTarget.StdArch())
-        {
-            foreach (string productVersion in new[] { "42.7.19", "42.7.19-preview.3.12345.6", "42.7.19+build.12345", "42.7.19-preview.3+build.12345" })
-                yield return [architecture[0], productVersion];
-        }
-    }
-
-    [Theory]
-    [InlineData("")]
-    [InlineData("not-a-version")]
-    [InlineData("42..19")]
-    [InlineData("42.7")]
-    [InlineData("42.7.19.1")]
-    public void GetRuntimeVersion_InvalidVersion_InitializesOutput(string productVersion)
-    {
-        Target target = RuntimeInfoTests.CreateTarget(new() { IsLittleEndian = true, Is64Bit = true },
-            [(Constants.Globals.RuntimeProductVersionString, productVersion)]);
-        DacDbiImpl dacDbi = new(target, legacyObj: null, new());
-        COR_VERSION version = new() { dwMajor = uint.MaxValue, dwMinor = uint.MaxValue, dwBuild = uint.MaxValue, dwSubBuild = uint.MaxValue };
-
-        int hr = dacDbi.GetRuntimeVersion(&version);
-
-        Assert.Equal(new FormatException().HResult, hr);
-        Assert.Equal(0u, version.dwMajor);
-        Assert.Equal(0u, version.dwMinor);
-        Assert.Equal(0u, version.dwBuild);
-        Assert.Equal(0u, version.dwSubBuild);
-    }
-
-    [Theory]
-    [ClassData(typeof(MockTarget.StdArch))]
-    public void GetRuntimeVersion_ContractFailure_InitializesOutput(MockTarget.Architecture arch)
-    {
-        InvalidOperationException exception = new("Target version is unavailable.");
-        var runtimeInfo = new Mock<IRuntimeInfo>();
-        runtimeInfo.Setup(r => r.GetRuntimeProductVersion()).Throws(exception);
-        TestPlaceholderTarget target = new TestPlaceholderTarget.Builder(arch).AddMockContract(runtimeInfo).Build();
-        DacDbiImpl dacDbi = new(target, legacyObj: null, new());
-        COR_VERSION version = new() { dwMajor = uint.MaxValue, dwMinor = uint.MaxValue, dwBuild = uint.MaxValue, dwSubBuild = uint.MaxValue };
-
-        int hr = dacDbi.GetRuntimeVersion(&version);
-
-        Assert.Equal(exception.HResult, hr);
-        Assert.Equal(0u, version.dwMajor);
-        Assert.Equal(0u, version.dwMinor);
-        Assert.Equal(0u, version.dwBuild);
-        Assert.Equal(0u, version.dwSubBuild);
-    }
-
-    [Theory]
-    [ClassData(typeof(MockTarget.StdArch))]
-    public void GetRuntimeVersion_NullOutput_ReturnsInvalidArgument(MockTarget.Architecture arch)
-    {
-        Target target = RuntimeInfoTests.CreateTarget(arch, []);
-        DacDbiImpl dacDbi = new(target, legacyObj: null, new());
-
-        Assert.Equal(System.HResults.E_INVALIDARG, dacDbi.GetRuntimeVersion(null));
-    }
-
-    [Theory]
-    [InlineData("wasm", "Browser", TargetArchitecture.Wasm, TargetOperatingSystem.Browser, 4u)]
-    [InlineData("wasm", "Unix", TargetArchitecture.Wasm, TargetOperatingSystem.Unix, 4u)]
-    [InlineData("arm64", "Apple", TargetArchitecture.Arm64, TargetOperatingSystem.Apple, 8u)]
-    [InlineData("x64", "Windows", TargetArchitecture.AMD64, TargetOperatingSystem.Windows, 8u)]
-    public void GetTargetInfo_ReportsOperatingSystem(
-        string architecture,
-        string operatingSystem,
-        TargetArchitecture expectedArchitecture,
-        TargetOperatingSystem expectedOperatingSystem,
-        uint pointerSize)
-    {
-        MockTarget.Architecture arch = new() { IsLittleEndian = true, Is64Bit = pointerSize == 8 };
-        Target target = RuntimeInfoTests.CreateTarget(arch,
-            [(Constants.Globals.Architecture, architecture), (Constants.Globals.OperatingSystem, operatingSystem)]);
-        DacDbiImpl dacDbi = new(target, legacyObj: null, new());
-        TargetInfo targetInfo = default;
-
-        int hr = dacDbi.GetTargetInfo(&targetInfo);
-
-        Assert.Equal(System.HResults.S_OK, hr);
-        Assert.Equal(expectedArchitecture, targetInfo.Arch);
-        Assert.Equal(expectedOperatingSystem, targetInfo.OS);
-        Assert.Equal(pointerSize, targetInfo.PointerSize);
-    }
-
     private static (DacDbiImpl DacDbi, TestPlaceholderTarget Target) CreateDacDbiWithLoader(
         MockTarget.Architecture arch,
         Action<MockLoaderBuilder, TestPlaceholderTarget.Builder> configure)
@@ -566,6 +462,9 @@ public unsafe class DacDbiImplTests
         mockLoader
             .Setup(l => l.GetAssembly(It.Is<Contracts.ModuleHandle>(h => h.Address == moduleAddr)))
             .Returns(new TargetPointer(assemblyAddr));
+        mockLoader
+            .Setup(l => l.GetSystemAssembly())
+            .Returns(new TargetPointer(assemblyAddr));
 
         DacDbiImpl dacDbi = CreateDacDbiWithMockLoader(arch, mockLoader);
 
@@ -640,6 +539,34 @@ public unsafe class DacDbiImplTests
 
         Assert.Equal(System.HResults.S_OK, hr);
         Assert.Empty(assemblies);
+    }
+
+    [Theory]
+    [ClassData(typeof(MockTarget.StdArch))]
+    public void EnumerateAssembliesInAppDomain_IncludesSystemAssembly(MockTarget.Architecture arch)
+    {
+        ulong appDomainAddr = 0x1000;
+        ulong systemAssemblyAddr = 0x2000;
+
+        var mockLoader = new Mock<ILoader>();
+        mockLoader
+            .Setup(l => l.GetModuleHandles(
+                new TargetPointer(appDomainAddr),
+                AssemblyIterationFlags.IncludeLoading | AssemblyIterationFlags.IncludeLoaded | AssemblyIterationFlags.IncludeExecution))
+            .Returns(Array.Empty<Contracts.ModuleHandle>());
+        mockLoader
+            .Setup(l => l.GetSystemAssembly())
+            .Returns(new TargetPointer(systemAssemblyAddr));
+
+        DacDbiImpl dacDbi = CreateDacDbiWithMockLoader(arch, mockLoader);
+
+        List<ulong> assemblies = new();
+        GCHandle gcHandle = GCHandle.Alloc(assemblies);
+        int hr = dacDbi.EnumerateAssembliesInAppDomain(appDomainAddr, &CollectAssemblyCallback, GCHandle.ToIntPtr(gcHandle));
+        gcHandle.Free();
+
+        Assert.Equal(System.HResults.S_OK, hr);
+        Assert.Equal([systemAssemblyAddr], assemblies);
     }
 
     [Theory]
@@ -985,135 +912,6 @@ public unsafe class DacDbiImplTests
     }
 
     [Theory]
-    [InlineData("x86", 0xccu)]
-    [InlineData("x64", 0x4d0u)]
-    public void GetTargetContextSize_OptionalExtendedRegisters(string targetArch, uint expectedBaseSize)
-    {
-        Target target = RuntimeInfoTests.CreateTarget(new() { IsLittleEndian = true, Is64Bit = targetArch != "x86" },
-            [(Constants.Globals.Architecture, targetArch)]);
-        DacDbiImpl dacDbi = new(target, legacyObj: null, new());
-        IPlatformAgnosticContext context = IPlatformAgnosticContext.GetContextForPlatform(target);
-        uint size;
-
-        Assert.Equal(System.HResults.S_OK, dacDbi.GetTargetContextSize(context.FullContextFlags, &size));
-        Assert.Equal(expectedBaseSize, size);
-        Assert.Equal(System.HResults.S_OK, dacDbi.GetTargetContextSize(context.AllContextFlags, &size));
-        Assert.Equal(context.Size, size);
-    }
-
-    [Theory]
-    [InlineData("x64", 16u, 31u, CorDebugRegister.REGISTER_AMD64_XMM0)]
-    [InlineData("arm64", 33u, 64u, CorDebugRegister.REGISTER_ARM64_V0)]
-    public void ConvertJitRegNumToCorDebugRegister_FloatingPointRegisters(
-        string targetArch, uint firstJitRegister, uint lastJitRegister, CorDebugRegister firstRegister)
-    {
-        Target target = RuntimeInfoTests.CreateTarget(new() { IsLittleEndian = true, Is64Bit = true },
-            [(Constants.Globals.Architecture, targetArch)]);
-        DacDbiImpl dacDbi = new(target, legacyObj: null, new());
-
-        for (uint jitRegister = firstJitRegister; jitRegister <= lastJitRegister; jitRegister++)
-        {
-            CorDebugRegister register = default;
-            Interop.BOOL isAmbientSP = Interop.BOOL.TRUE;
-
-            int hr = dacDbi.ConvertJitRegNumToCorDebugRegister(jitRegister, &register, &isAmbientSP);
-
-            Assert.Equal(System.HResults.S_OK, hr);
-            Assert.Equal((CorDebugRegister)((uint)firstRegister + jitRegister - firstJitRegister), register);
-            Assert.Equal(Interop.BOOL.FALSE, isAmbientSP);
-        }
-
-        CorDebugRegister invalidRegister = firstRegister;
-        Interop.BOOL invalidIsAmbientSP = Interop.BOOL.TRUE;
-        Assert.Equal(System.HResults.E_INVALIDARG,
-            dacDbi.ConvertJitRegNumToCorDebugRegister(lastJitRegister + 1, &invalidRegister, &invalidIsAmbientSP));
-        Assert.Equal(default, invalidRegister);
-        Assert.Equal(Interop.BOOL.FALSE, invalidIsAmbientSP);
-    }
-
-    [Theory]
-    [MemberData(nameof(TargetArchitectures))]
-    public void CopyContext_CopyModeControlsContextFlags(MockTarget.Architecture arch, string targetArch)
-    {
-        var target = new TestPlaceholderTarget.Builder(arch)
-            .AddGlobalStrings((Constants.Globals.Architecture, targetArch))
-            .AddContract<IRuntimeInfo>(version: "c1")
-            .Build();
-        DacDbiImpl dacDbi = new(target, legacyObj: null, new());
-
-        IPlatformAgnosticContext destinationContext = IPlatformAgnosticContext.GetContextForPlatform(target);
-        IPlatformAgnosticContext sourceContext = IPlatformAgnosticContext.GetContextForPlatform(target);
-        destinationContext.RawContextFlags = destinationContext.ContextControlFlags;
-        sourceContext.RawContextFlags = sourceContext.FullContextFlags;
-
-        string sourceOnlyRegister = targetArch switch
-        {
-            "x86" => "edi",
-            "x64" => "rax",
-            "arm" => "r0",
-            "arm64" => "x0",
-            "loongarch64" => "a0",
-            "riscv64" => "gp",
-            _ => throw new InvalidOperationException(targetArch),
-        };
-        TargetNUInt expectedValue = new(0x1234);
-        Assert.True(sourceContext.TrySetRegister(sourceOnlyRegister, expectedValue));
-
-        byte[] destinationBytes = destinationContext.GetBytes().ToArray();
-        byte[] sourceBytes = sourceContext.GetBytes().ToArray();
-        fixed (byte* pDestination = destinationBytes)
-        fixed (byte* pSource = sourceBytes)
-        {
-            ContextBuffer destinationBuffer = new() { pContextBytes = pDestination, contextSize = (uint)destinationBytes.Length };
-            ContextBuffer sourceBuffer = new() { pContextBytes = pSource, contextSize = (uint)sourceBytes.Length };
-            int hr = dacDbi.CopyContext(destinationBuffer, sourceBuffer, ContextCopyMode.PreserveDestinationFlags, flags: 0);
-            Assert.Equal(System.HResults.S_OK, hr);
-        }
-
-        destinationContext.FillFromBuffer(destinationBytes);
-        Assert.Equal(destinationContext.ContextControlFlags, destinationContext.RawContextFlags);
-        Assert.True(destinationContext.TryReadRegister(sourceOnlyRegister, out TargetNUInt preservedValue));
-        Assert.NotEqual(expectedValue, preservedValue);
-
-        fixed (byte* pDestination = destinationBytes)
-        fixed (byte* pSource = sourceBytes)
-        {
-            ContextBuffer destinationBuffer = new() { pContextBytes = pDestination, contextSize = (uint)destinationBytes.Length };
-            ContextBuffer sourceBuffer = new() { pContextBytes = pSource, contextSize = (uint)sourceBytes.Length };
-            int hr = dacDbi.CopyContext(destinationBuffer, sourceBuffer, ContextCopyMode.MergeSourceFlags, flags: 0);
-            Assert.Equal(System.HResults.S_OK, hr);
-        }
-
-        destinationContext.FillFromBuffer(destinationBytes);
-        Assert.Equal(sourceContext.FullContextFlags, destinationContext.RawContextFlags);
-        Assert.True(destinationContext.TryReadRegister(sourceOnlyRegister, out TargetNUInt actualValue));
-        Assert.Equal(expectedValue, actualValue);
-
-        TargetNUInt destinationValue = new(0x5678);
-        destinationContext.RawContextFlags = destinationContext.FullContextFlags;
-        Assert.True(destinationContext.TrySetRegister(sourceOnlyRegister, destinationValue));
-        destinationBytes = destinationContext.GetBytes().ToArray();
-
-        fixed (byte* pDestination = destinationBytes)
-        fixed (byte* pSource = sourceBytes)
-        {
-            ContextBuffer destinationBuffer = new() { pContextBytes = pDestination, contextSize = (uint)destinationBytes.Length };
-            ContextBuffer sourceBuffer = new() { pContextBytes = pSource, contextSize = (uint)sourceBytes.Length };
-            int hr = dacDbi.CopyContext(
-                destinationBuffer,
-                sourceBuffer,
-                ContextCopyMode.UseExplicitFlags,
-                flags: 0);
-            Assert.Equal(System.HResults.S_OK, hr);
-        }
-
-        destinationContext.FillFromBuffer(destinationBytes);
-        Assert.Equal(0u, destinationContext.RawContextFlags);
-        Assert.True(destinationContext.TryReadRegister(sourceOnlyRegister, out actualValue));
-        Assert.Equal(destinationValue, actualValue);
-    }
-
-    [Theory]
     [MemberData(nameof(TargetArchitectures_SpRange))]
     public void CheckContext_WithControlFlag_ValidatesSpRange(MockTarget.Architecture arch, string targetArch, ulong sp, int expectedHr)
     {
@@ -1123,30 +921,12 @@ public unsafe class DacDbiImplTests
         IPlatformAgnosticContext ctx = IPlatformAgnosticContext.GetContextForPlatform(target);
         ctx.RawContextFlags = ctx.ContextControlFlags;
         ctx.StackPointer = new TargetPointer(sp);
-        byte[] bytes = ctx.GetBytes().ToArray();
+        byte[] bytes = ctx.GetBytes();
 
         fixed (byte* pCtx = bytes)
         {
-            ContextBuffer contextBuffer = new() { pContextBytes = pCtx, contextSize = (uint)bytes.Length };
-            int hr = dacDbi.CheckContext(ThreadAddr, contextBuffer);
+            int hr = dacDbi.CheckContext(ThreadAddr, pCtx);
             Assert.Equal(expectedHr, hr);
-        }
-    }
-
-    [Theory]
-    [MemberData(nameof(TargetArchitectures))]
-    public void CheckContext_UndersizedBuffer_ReturnsInvalidArgument(MockTarget.Architecture arch, string targetArch)
-    {
-        const ulong ThreadAddr = 0x1000;
-        var (dacDbi, target) = CreateCheckContextDacDbi(arch, targetArch, ThreadAddr, stackBase: 0x8000, stackLimit: 0x4000);
-        uint contextSize = IPlatformAgnosticContext.GetContextForPlatform(target).Size;
-        byte[] bytes = new byte[(int)contextSize - 1];
-
-        fixed (byte* pCtx = bytes)
-        {
-            ContextBuffer contextBuffer = new() { pContextBytes = pCtx, contextSize = (uint)bytes.Length };
-            int hr = dacDbi.CheckContext(ThreadAddr, contextBuffer);
-            Assert.Equal(System.HResults.E_INVALIDARG, hr);
         }
     }
 
@@ -1168,12 +948,11 @@ public unsafe class DacDbiImplTests
         IPlatformAgnosticContext ctx = IPlatformAgnosticContext.GetContextForPlatform(target);
         ctx.RawContextFlags = 0;
         ctx.StackPointer = new TargetPointer(0x2000);
-        byte[] bytes = ctx.GetBytes().ToArray();
+        byte[] bytes = ctx.GetBytes();
 
         fixed (byte* pCtx = bytes)
         {
-            ContextBuffer contextBuffer = new() { pContextBytes = pCtx, contextSize = (uint)bytes.Length };
-            int hr = dacDbi.CheckContext(ThreadAddr, contextBuffer);
+            int hr = dacDbi.CheckContext(ThreadAddr, pCtx);
             Assert.Equal(System.HResults.S_OK, hr);
         }
 
@@ -1220,8 +999,14 @@ public unsafe class DacDbiImplTests
         Mock<IExecutionManager> executionManager,
         Mock<IPrecodeStubs> precodeStubs,
         Mock<ICodeVersions> codeVersions,
-        ulong defaultEnCVersion = CorDBDefaultEnCFunctionVersion)
+        ulong defaultEnCVersion = CorDBDefaultEnCFunctionVersion,
+        bool portableEntrypoints = false)
     {
+        var featureFlags = new Mock<IFeatureFlags>();
+        featureFlags
+            .Setup(f => f.IsEnabled(RuntimeFeature.PortableEntrypoints))
+            .Returns(portableEntrypoints);
+
         var target = new TestPlaceholderTarget.Builder(arch)
             .UseReader((_, _) => -1)
             .AddGlobals((Constants.Globals.CorDBDefaultEnCFunctionVersion, defaultEnCVersion))
@@ -1230,116 +1015,10 @@ public unsafe class DacDbiImplTests
             .AddMockContract(executionManager)
             .AddMockContract(precodeStubs)
             .AddMockContract(codeVersions)
+            .AddMockContract(featureFlags)
             .AddMockContract(new Mock<IPlatformMetadata>())
             .Build();
         return new DacDbiImpl(target, legacyObj: null, new());
-    }
-
-    [UnmanagedCallersOnly]
-    private static unsafe void CollectAsyncLocalCallback(AsyncLocalData* pLocal, nint pUserData)
-    {
-        GCHandle handle = GCHandle.FromIntPtr(pUserData);
-        ((List<AsyncLocalData>)handle.Target!).Add(*pLocal);
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void EnumerateAsyncLocals_MapsEntryPointToDiagnosticCodeStart(bool useCodeAddress)
-    {
-        MockTarget.Architecture arch = new() { IsLittleEndian = true, Is64Bit = true };
-        TargetPointer methodDesc = new(0xf0003000);
-        TargetCodePointer entryPoint = new(0xf0005000);
-        TargetCodePointer codeStart = new(0xf0006100);
-        const ulong CodeAddress = 0xf0006140;
-        MethodDescHandle methodDescHandle = new(methodDesc);
-        NativeCodeVersionHandle nativeCodeVersion = NativeCodeVersionHandle.CreateSynthetic(methodDesc);
-
-        var rts = new Mock<IRuntimeTypeSystem>();
-        rts.Setup(r => r.GetMethodDescHandle(methodDesc)).Returns(methodDescHandle);
-        rts.Setup(r => r.GetAsyncMethodFlags(methodDescHandle)).Returns(AsyncMethodFlags.None);
-        rts.Setup(r => r.IsDiagnosticsHidden(methodDescHandle)).Returns(false);
-        rts.Setup(r => r.GetNativeCode(methodDescHandle)).Returns(entryPoint);
-
-        var codeVersions = new Mock<ICodeVersions>();
-        codeVersions.Setup(c => c.GetNativeCodeVersionForIP(new TargetCodePointer(CodeAddress))).Returns(nativeCodeVersion);
-        codeVersions.Setup(c => c.GetNativeCode(nativeCodeVersion)).Returns(entryPoint);
-
-        var executionManager = new Mock<IExecutionManager>();
-        executionManager.Setup(e => e.GetDiagnosticCodeStartFromEntryPoint(entryPoint)).Returns(codeStart);
-
-        var debugInfo = new Mock<IDebugInfo>(MockBehavior.Strict);
-        debugInfo.Setup(d => d.GetAsyncSuspensionPoints(codeStart)).Returns(
-        [
-            new AsyncSuspensionInfo
-            {
-                NativeOffset = 0x10,
-                Locals = [new AsyncLocalInfo { Offset = 8, ILVarNumber = 1 }, new AsyncLocalInfo { Offset = 16, ILVarNumber = 3 }],
-            },
-        ]);
-
-        var target = new TestPlaceholderTarget.Builder(arch)
-            .UseReader((_, _) => -1)
-            .AddMockContract(rts)
-            .AddMockContract(codeVersions)
-            .AddMockContract(executionManager)
-            .AddMockContract(debugInfo)
-            .Build();
-        DacDbiImpl dacDbi = new(target, legacyObj: null, new());
-
-        List<AsyncLocalData> locals = new();
-        GCHandle gcHandle = GCHandle.Alloc(locals);
-        try
-        {
-            int hr = dacDbi.EnumerateAsyncLocals(
-                methodDesc.Value,
-                useCodeAddress ? CodeAddress : 0,
-                state: 0,
-                &CollectAsyncLocalCallback,
-                GCHandle.ToIntPtr(gcHandle));
-
-            Assert.Equal(System.HResults.S_OK, hr);
-        }
-        finally
-        {
-            gcHandle.Free();
-        }
-
-        Assert.Equal([(8u, 1u), (16u, 3u)], locals.ConvertAll(l => (l.Offset, l.IlVarNum)));
-    }
-
-    [Theory]
-    [ClassData(typeof(MockTarget.StdArch))]
-    public void IsDiagnosticsHiddenOrLCGMethod_DistinguishesExplicitlyHiddenLCG(MockTarget.Architecture arch)
-    {
-        MethodDescHandle methodDesc = new(new TargetPointer(0x1000));
-        (bool ExplicitlyHidden, bool DiagnosticsHidden, bool LCG, DynamicMethodType Expected)[] cases =
-        [
-            (true, true, true, DynamicMethodType.kDiagnosticHiddenLCGMethod),
-            (false, true, false, DynamicMethodType.kDiagnosticHidden),
-            (false, false, true, DynamicMethodType.kLCGMethod),
-            (false, false, false, DynamicMethodType.kNone),
-            (false, true, true, DynamicMethodType.kDiagnosticHidden),
-        ];
-
-        foreach (var testCase in cases)
-        {
-            var rts = new Mock<IRuntimeTypeSystem>();
-            rts.Setup(r => r.GetMethodDescHandle(methodDesc.Address)).Returns(methodDesc);
-            rts.Setup(r => r.IsDiagnosticsHiddenLCGMethod(methodDesc)).Returns(testCase.ExplicitlyHidden);
-            rts.Setup(r => r.IsDiagnosticsHidden(methodDesc)).Returns(testCase.DiagnosticsHidden);
-            rts.Setup(r => r.IsDynamicMethod(methodDesc)).Returns(testCase.LCG);
-            TestPlaceholderTarget target = new TestPlaceholderTarget.Builder(arch)
-                .AddMockContract(rts)
-                .Build();
-            DacDbiImpl dacDbi = new(target, legacyObj: null, new());
-            int result = -1;
-
-            int hr = dacDbi.IsDiagnosticsHiddenOrLCGMethod(methodDesc.Address.Value, &result);
-
-            Assert.Equal(System.HResults.S_OK, hr);
-            Assert.Equal((int)testCase.Expected, result);
-        }
     }
 
     [Theory]
@@ -1372,15 +1051,14 @@ public unsafe class DacDbiImplTests
         rts.Setup(r => r.GetMethodDescHandle(methodDesc)).Returns(methodDescHandle);
         rts.Setup(r => r.GetMethodDescHandle(asyncVariant)).Returns(asyncVariantHandle);
         rts.Setup(r => r.GetAsyncMethodFlags(methodDescHandle)).Returns(AsyncMethodFlags.Thunk);
-        rts.Setup(r => r.IsDiagnosticsHidden(methodDescHandle)).Returns(true);
         rts.Setup(r => r.GetAsyncVariant(methodDescHandle)).Returns(asyncVariant);
         rts.Setup(r => r.GetNativeCode(asyncVariantHandle)).Returns(interpreterPrecode);
         rts.Setup(r => r.GetMethodTable(asyncVariantHandle)).Throws(new VirtualReadException());
 
         var precodeStubs = new Mock<IPrecodeStubs>();
+        precodeStubs.Setup(p => p.GetInterpreterCodeFromInterpreterPrecodeIfPresent(interpreterPrecode)).Returns(nativeCode);
 
         var executionManager = new Mock<IExecutionManager>();
-        executionManager.Setup(e => e.GetDiagnosticCodeStartFromEntryPoint(interpreterPrecode)).Returns(nativeCode);
         executionManager.Setup(e => e.GetCodeBlockHandle(nativeCode)).Returns(codeBlock);
         executionManager
             .Setup(e => e.GetMethodRegionInfo(codeBlock, out It.Ref<uint>.IsAny, out It.Ref<TargetPointer>.IsAny, out It.Ref<uint>.IsAny))
@@ -1463,9 +1141,9 @@ public unsafe class DacDbiImplTests
         ILCodeVersionHandle ilCodeVersion = ILCodeVersionHandle.CreateExplicit(new TargetPointer(0x8000));
 
         var precodeStubs = new Mock<IPrecodeStubs>();
+        precodeStubs.Setup(p => p.GetInterpreterCodeFromInterpreterPrecodeIfPresent(new TargetCodePointer(CodeAddress))).Returns(nativeCode);
 
         var executionManager = new Mock<IExecutionManager>();
-        executionManager.Setup(e => e.GetDiagnosticCodeStartFromEntryPoint(new TargetCodePointer(CodeAddress))).Returns(nativeCode);
         executionManager.Setup(e => e.GetCodeBlockHandle(nativeCode)).Returns(codeBlock);
         executionManager.Setup(e => e.GetStartAddress(codeBlock)).Returns(codeStart);
         executionManager.Setup(e => e.GetMethodDesc(codeBlock)).Returns(methodDesc);
@@ -1510,6 +1188,112 @@ public unsafe class DacDbiImplTests
         Assert.Equal(MethodToken, functionToken);
     }
 
+    [Fact]
+    public void GetNativeCodeInfoForAddr_PortableEntrypoints_ResolvesInterpreterCode()
+    {
+        MockTarget.Architecture arch = new() { IsLittleEndian = true, Is64Bit = false };
+        const ulong CodeAddress = 0x5000;
+        const ulong InterpreterCodeAddress = 0x6000;
+        TargetPointer methodDesc = new(0x3000);
+        TargetPointer methodTable = new(0x4000);
+        CodeBlockHandle codeBlock = new(new TargetPointer(InterpreterCodeAddress));
+        MethodDescHandle methodDescHandle = new(methodDesc);
+        ITypeHandle typeHandle = new TargetTypeHandle(methodTable);
+
+        var executionManager = new Mock<IExecutionManager>();
+        executionManager
+            .Setup(e => e.GetInterpreterCodeFromPortableEntryPoint(new TargetCodePointer(CodeAddress)))
+            .Returns(new TargetCodePointer(InterpreterCodeAddress));
+        executionManager.Setup(e => e.GetCodeBlockHandle(new TargetCodePointer(InterpreterCodeAddress))).Returns(codeBlock);
+        executionManager.Setup(e => e.GetStartAddress(codeBlock)).Returns(new TargetPointer(InterpreterCodeAddress));
+        executionManager.Setup(e => e.GetMethodDesc(codeBlock)).Returns(methodDesc);
+        executionManager
+            .Setup(e => e.GetMethodRegionInfo(codeBlock, out It.Ref<uint>.IsAny, out It.Ref<TargetPointer>.IsAny, out It.Ref<uint>.IsAny))
+            .Callback(new GetMethodRegionInfoCallback((CodeBlockHandle _, out uint hotSize, out TargetPointer coldStart, out uint coldSize) =>
+            {
+                hotSize = 0x40;
+                coldStart = TargetPointer.Null;
+                coldSize = 0;
+            }));
+
+        var rts = new Mock<IRuntimeTypeSystem>();
+        rts.Setup(r => r.GetMethodDescHandle(methodDesc)).Returns(methodDescHandle);
+        rts.SetupSequence(r => r.GetMethodTable(methodDescHandle))
+            .Throws(new VirtualReadException())
+            .Returns(methodTable);
+        rts.Setup(r => r.GetTypeHandle(methodTable)).Returns(typeHandle);
+        rts.Setup(r => r.GetModule(typeHandle)).Returns(new TargetPointer(0x2000));
+        rts.Setup(r => r.GetMethodToken(methodDescHandle)).Returns(MdtMethodDef | 1);
+
+        var precodeStubs = new Mock<IPrecodeStubs>(MockBehavior.Strict);
+        DacDbiImpl dacDbi = CreateNativeCodeDacDbi(
+            arch,
+            new Mock<ILoader>(),
+            rts,
+            executionManager,
+            precodeStubs,
+            new Mock<ICodeVersions>(),
+            portableEntrypoints: true);
+        NativeCodeFunctionData result;
+
+        int hr = dacDbi.GetNativeCodeInfoForAddr(CodeAddress, &result, null, null);
+
+        Assert.Equal(System.HResults.S_OK, hr);
+        Assert.Equal(InterpreterCodeAddress, result.hotRegion.pAddress);
+        precodeStubs.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public void GetNativeCodeInfoForAddr_PortableEntrypoints_PreservesInterpreterCode()
+    {
+        MockTarget.Architecture arch = new() { IsLittleEndian = true, Is64Bit = false };
+        const ulong InterpreterCodeAddress = 0x6000;
+        TargetPointer methodDesc = new(0x3000);
+        TargetPointer methodTable = new(0x4000);
+        CodeBlockHandle codeBlock = new(new TargetPointer(InterpreterCodeAddress));
+        MethodDescHandle methodDescHandle = new(methodDesc);
+        ITypeHandle typeHandle = new TargetTypeHandle(methodTable);
+
+        var executionManager = new Mock<IExecutionManager>(MockBehavior.Strict);
+        executionManager.Setup(e => e.GetCodeBlockHandle(new TargetCodePointer(InterpreterCodeAddress))).Returns(codeBlock);
+        executionManager.Setup(e => e.GetStartAddress(codeBlock)).Returns(new TargetPointer(InterpreterCodeAddress));
+        executionManager.Setup(e => e.GetMethodDesc(codeBlock)).Returns(methodDesc);
+        executionManager
+            .Setup(e => e.GetMethodRegionInfo(codeBlock, out It.Ref<uint>.IsAny, out It.Ref<TargetPointer>.IsAny, out It.Ref<uint>.IsAny))
+            .Callback(new GetMethodRegionInfoCallback((CodeBlockHandle _, out uint hotSize, out TargetPointer coldStart, out uint coldSize) =>
+            {
+                hotSize = 0x40;
+                coldStart = TargetPointer.Null;
+                coldSize = 0;
+            }));
+
+        var rts = new Mock<IRuntimeTypeSystem>();
+        rts.Setup(r => r.GetMethodDescHandle(methodDesc)).Returns(methodDescHandle);
+        rts.SetupSequence(r => r.GetMethodTable(methodDescHandle))
+            .Throws(new VirtualReadException())
+            .Returns(methodTable);
+        rts.Setup(r => r.GetTypeHandle(methodTable)).Returns(typeHandle);
+        rts.Setup(r => r.GetModule(typeHandle)).Returns(new TargetPointer(0x2000));
+        rts.Setup(r => r.GetMethodToken(methodDescHandle)).Returns(MdtMethodDef | 1);
+
+        var precodeStubs = new Mock<IPrecodeStubs>(MockBehavior.Strict);
+        DacDbiImpl dacDbi = CreateNativeCodeDacDbi(
+            arch,
+            new Mock<ILoader>(),
+            rts,
+            executionManager,
+            precodeStubs,
+            new Mock<ICodeVersions>(),
+            portableEntrypoints: true);
+        NativeCodeFunctionData result;
+
+        int hr = dacDbi.GetNativeCodeInfoForAddr(InterpreterCodeAddress, &result, null, null);
+
+        Assert.Equal(System.HResults.S_OK, hr);
+        Assert.Equal(InterpreterCodeAddress, result.hotRegion.pAddress);
+        precodeStubs.VerifyNoOtherCalls();
+    }
+
     [Theory]
     [ClassData(typeof(MockTarget.StdArch))]
     public void GetNativeCodeInfoForAddr_MissingRegionData_PreservesHotStart(MockTarget.Architecture arch)
@@ -1523,9 +1307,9 @@ public unsafe class DacDbiImplTests
         ITypeHandle typeHandle = new TargetTypeHandle(methodTable);
 
         var precodeStubs = new Mock<IPrecodeStubs>();
+        precodeStubs.Setup(p => p.GetInterpreterCodeFromInterpreterPrecodeIfPresent(new TargetCodePointer(CodeAddress))).Throws(new VirtualReadException());
 
         var executionManager = new Mock<IExecutionManager>();
-        executionManager.Setup(e => e.GetDiagnosticCodeStartFromEntryPoint(new TargetCodePointer(CodeAddress))).Throws(new VirtualReadException());
         executionManager.Setup(e => e.GetCodeBlockHandle(new TargetCodePointer(CodeAddress))).Returns(codeBlock);
         executionManager.Setup(e => e.GetStartAddress(codeBlock)).Returns(codeStart);
         executionManager.Setup(e => e.GetMethodDesc(codeBlock)).Returns(methodDesc);
@@ -1978,6 +1762,41 @@ public unsafe class DacDbiImplTests
     }
 
     [Theory]
+    [ClassData(typeof(MockTarget.StdArch))]
+    public void GetStackWalkCurrentFrameInfo_NativeFrameWithoutDebuggerContract_ReturnsNativeFrame(MockTarget.Architecture arch)
+    {
+        var frameHandle = new Mock<IStackDataFrameHandle>();
+        frameHandle.SetupGet(h => h.State).Returns(StackWalkState.NativeMarker);
+
+        var stackWalk = new Mock<IStackWalk>();
+        stackWalk
+            .Setup(s => s.CreateStackWalk(It.IsAny<ThreadData>(), It.IsAny<byte[]>(), true))
+            .Returns([frameHandle.Object]);
+        stackWalk.Setup(s => s.GetInstructionPointer(frameHandle.Object)).Returns(new TargetCodePointer(0x3000));
+
+        var target = new TestPlaceholderTarget.Builder(arch)
+            .AddMockContract(stackWalk)
+            .Build();
+        DacDbiImpl dacDbi = new(target, legacyObj: null, new());
+        StackWalkHandleData handleData = new(stackWalk.Object, default);
+        handleData.Reset([], isFirst: true);
+        nuint stackWalkHandle = handleData.GetHandle();
+
+        try
+        {
+            Legacy.FrameType frameType;
+            int hr = dacDbi.GetStackWalkCurrentFrameInfo(stackWalkHandle, 0, &frameType);
+
+            Assert.Equal(System.HResults.S_OK, hr);
+            Assert.Equal(Legacy.FrameType.NativeStackFrame, frameType);
+        }
+        finally
+        {
+            Assert.Equal(System.HResults.S_OK, dacDbi.DeleteStackWalk(stackWalkHandle));
+        }
+    }
+
+    [Theory]
     [InlineData(DebugVarLocKind.Register, false, false, VarLocType.VLT_REG)]
     [InlineData(DebugVarLocKind.Register, false, true, VarLocType.VLT_REG_FP)]
     [InlineData(DebugVarLocKind.Register, true, false, VarLocType.VLT_REG_BYREF)]
@@ -2020,6 +1839,39 @@ public unsafe class DacDbiImplTests
         VarLoc result = DacDbiImpl.ConvertToVarLoc(varInfo);
         Assert.Equal(5u, result.vlsBaseReg);
         Assert.Equal(-0x28, result.vlsOffset);
+    }
+
+    [Theory]
+    [InlineData(Architecture.X86, 5u)]
+    [InlineData(Architecture.X64, 5u)]
+    [InlineData(Architecture.Arm, 11u)]
+    [InlineData(Architecture.Arm64, 29u)]
+    public void ConvertToVarLoc_WasmStack_MapsFramePointerToDbiArchitecture(Architecture dbiArchitecture, uint expectedRegister)
+    {
+        var varInfo = new DebugVarInfo { Kind = DebugVarLocKind.Stack, BaseRegister = 0, StackOffset = 0x28 };
+
+        VarLoc result = DacDbiImpl.ConvertToVarLoc(varInfo, RuntimeInfoArchitecture.Wasm, dbiArchitecture);
+
+        Assert.Equal(expectedRegister, result.vlsBaseReg);
+        Assert.Equal(0x28, result.vlsOffset);
+    }
+
+    [Fact]
+    public void ConvertContextForDbi_WasmToX64_MapsControlRegisters()
+    {
+        IPlatformAgnosticContext wasmContext = IPlatformAgnosticContext.GetContextForArchitecture(RuntimeInfoArchitecture.Wasm);
+        wasmContext.StackPointer = new TargetPointer(0x1234);
+        wasmContext.FramePointer = new TargetPointer(0x5678);
+        wasmContext.InstructionPointer = new TargetCodePointer(0x9abc);
+
+        byte[] result = DacDbiImpl.ConvertContextForDbi(wasmContext, Architecture.X64);
+
+        IPlatformAgnosticContext dbiContext = IPlatformAgnosticContext.GetContextForArchitecture(RuntimeInfoArchitecture.X64);
+        dbiContext.FillFromBuffer(result);
+        Assert.Equal(0x1234UL, dbiContext.StackPointer.Value);
+        Assert.Equal(0x5678UL, dbiContext.FramePointer.Value);
+        Assert.Equal(0x9abcUL, dbiContext.InstructionPointer.Value);
+        Assert.Equal(dbiContext.FullContextFlags, dbiContext.RawContextFlags);
     }
 
     [Fact]
@@ -2193,6 +2045,101 @@ public unsafe class DacDbiImplTests
 
     [Theory]
     [ClassData(typeof(MockTarget.StdArch))]
+    public void GetModuleMetaDataFileInfo_ReturnsOptionalPEIdentity(MockTarget.Architecture arch)
+    {
+        const ulong VmModule = 0x1000;
+        const uint ExpectedTimeStamp = 0x12345678;
+        const uint ExpectedImageSize = 0x00123000;
+        const string ExpectedPath = "test.dll";
+        Contracts.ModuleHandle handle = new(new TargetPointer(VmModule));
+        var mockLoader = new Mock<ILoader>();
+        uint timeStamp = ExpectedTimeStamp;
+        uint imageSize = ExpectedImageSize;
+        mockLoader.Setup(l => l.GetModuleHandleFromModulePtr(new TargetPointer(VmModule))).Returns(handle);
+        mockLoader.Setup(l => l.GetFileHeadersInfo(handle, out timeStamp, out imageSize)).Returns(true);
+        mockLoader.Setup(l => l.GetPath(handle)).Returns(ExpectedPath);
+        TestPlaceholderTarget target = new TestPlaceholderTarget.Builder(arch)
+            .AddMockContract(mockLoader)
+            .Build();
+        DacDbiImpl dacDbi = new(target, legacyObj: null, new());
+        using NativeStringHolder path = new();
+        uint actualTimeStamp = 0;
+        uint actualImageSize = 0;
+        Interop.BOOL result = Interop.BOOL.FALSE;
+
+        int hr = dacDbi.GetModuleMetaDataFileInfo(
+            VmModule, &actualTimeStamp, &actualImageSize, path.Ptr, &result);
+
+        Assert.Equal(System.HResults.S_OK, hr);
+        Assert.Equal(Interop.BOOL.TRUE, result);
+        Assert.Equal(ExpectedTimeStamp, actualTimeStamp);
+        Assert.Equal(ExpectedImageSize, actualImageSize);
+        Assert.Equal(ExpectedPath, path.Value);
+    }
+
+    [Theory]
+    [ClassData(typeof(MockTarget.StdArch))]
+    public void GetModuleMetaDataFileInfo_NoPEIdentityLeavesValuesZero(MockTarget.Architecture arch)
+    {
+        const ulong VmModule = 0x1000;
+        Contracts.ModuleHandle handle = new(new TargetPointer(VmModule));
+        var mockLoader = new Mock<ILoader>();
+        uint unusedTimeStamp = 0;
+        uint unusedImageSize = 0;
+        mockLoader.Setup(l => l.GetModuleHandleFromModulePtr(new TargetPointer(VmModule))).Returns(handle);
+        mockLoader.Setup(l => l.GetFileHeadersInfo(handle, out unusedTimeStamp, out unusedImageSize)).Returns(false);
+        mockLoader.Setup(l => l.GetPath(handle)).Returns(string.Empty);
+        mockLoader.Setup(l => l.GetFileName(handle)).Returns("webcil.dll");
+        TestPlaceholderTarget target = new TestPlaceholderTarget.Builder(arch)
+            .AddMockContract(mockLoader)
+            .Build();
+        DacDbiImpl dacDbi = new(target, legacyObj: null, new());
+        using NativeStringHolder path = new();
+        uint actualTimeStamp = uint.MaxValue;
+        uint actualImageSize = uint.MaxValue;
+        Interop.BOOL result = Interop.BOOL.TRUE;
+
+        int hr = dacDbi.GetModuleMetaDataFileInfo(
+            VmModule, &actualTimeStamp, &actualImageSize, path.Ptr, &result);
+
+        Assert.Equal(System.HResults.S_OK, hr);
+        Assert.Equal(Interop.BOOL.FALSE, result);
+        Assert.Equal(0u, actualTimeStamp);
+        Assert.Equal(0u, actualImageSize);
+        Assert.Equal("webcil.dll", path.Value);
+    }
+
+    [Theory]
+    [ClassData(typeof(MockTarget.StdArch))]
+    public void GetModuleMetaDataFileInfo_FailureLeavesOutputsInitialized(MockTarget.Architecture arch)
+    {
+        const ulong VmModule = 0x1000;
+        InvalidOperationException exception = new();
+        var mockLoader = new Mock<ILoader>();
+        mockLoader
+            .Setup(l => l.GetModuleHandleFromModulePtr(new TargetPointer(VmModule)))
+            .Throws(exception);
+        TestPlaceholderTarget target = new TestPlaceholderTarget.Builder(arch)
+            .AddMockContract(mockLoader)
+            .Build();
+        DacDbiImpl dacDbi = new(target, legacyObj: null, new());
+        using NativeStringHolder path = new();
+        uint actualTimeStamp = uint.MaxValue;
+        uint actualImageSize = uint.MaxValue;
+        Interop.BOOL result = Interop.BOOL.TRUE;
+
+        int hr = dacDbi.GetModuleMetaDataFileInfo(
+            VmModule, &actualTimeStamp, &actualImageSize, path.Ptr, &result);
+
+        Assert.Equal(exception.HResult, hr);
+        Assert.Equal(Interop.BOOL.FALSE, result);
+        Assert.Equal(0u, actualTimeStamp);
+        Assert.Equal(0u, actualImageSize);
+        Assert.Null(path.Value);
+    }
+
+    [Theory]
+    [ClassData(typeof(MockTarget.StdArch))]
     public void GetMetadata_NonDynamicModule(MockTarget.Architecture arch)
     {
         ulong vmModule = 0x1000;
@@ -2327,5 +2274,4 @@ public unsafe class DacDbiImplTests
         Assert.Equal(System.HResults.S_OK, hr);
         Assert.Equal(Interop.BOOL.TRUE, result);
     }
-
 }

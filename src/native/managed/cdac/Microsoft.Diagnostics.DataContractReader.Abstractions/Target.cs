@@ -27,11 +27,6 @@ public abstract class Target
     /// </summary>
     public abstract bool IsLittleEndian { get; }
 
-    /// <summary>Attempts to locate the runtime image in the target.</summary>
-    /// <param name="imageBase">When this method returns, contains the image base, or a null target pointer if unavailable.</param>
-    /// <returns><see langword="true"/> if the image base is available; otherwise, <see langword="false"/>.</returns>
-    public abstract bool TryGetRuntimeImageBase(out TargetPointer imageBase);
-
     /// <summary>
     /// Fills a buffer with the context of the given thread
     /// </summary>
@@ -296,6 +291,28 @@ public abstract class Target
         /// Clear all cached data
         /// </summary>
         void Clear();
+
+        /// <summary>
+        /// Clear cached data for a forward-execution flush, keeping entries that may survive it
+        /// (see <see cref="CrossStopCache"/>). Returns false if nothing was kept and the flush must be treated as
+        /// <see cref="FlushScope.All"/>.
+        /// </summary>
+        bool TryClearForForwardExecution()
+        {
+            Clear();
+            return false;
+        }
+
+        /// <summary>Number of flushes so far; a new stop starts after each flush.</summary>
+        int Epoch => 0;
+
+        /// <summary>
+        /// True if the entry survived the last forward-execution flush. Has no side effects and never reads the target.
+        /// </summary>
+        bool IsKeptAcrossStops<T>(ulong address) => false;
+
+        /// <summary>Why kept data was cleared at the last flush, if it was.</summary>
+        string? CrossStopDisabledReason => null;
     }
 
     /// <summary>
@@ -360,7 +377,19 @@ public abstract class Target
     /// </summary>
     public virtual void Flush(FlushScope scope)
     {
+        if (CrossStopCache.Enabled && scope == FlushScope.ForwardExecution)
+        {
+            // Kept data survives only if the data cache agrees (no pending invalidate-all, no collectible
+            // assemblies); otherwise contracts must drop their kept results too.
+            bool kept = ProcessedData.TryClearForForwardExecution();
+            Contracts.Flush(kept ? FlushScope.ForwardExecution : FlushScope.All);
+            CrossStopCache.RecordFlush(ProcessedData.Epoch, scope.ToString(), kept ? scope.ToString() : nameof(FlushScope.All), ProcessedData.CrossStopDisabledReason);
+            return;
+        }
+
         ProcessedData.Clear();
         Contracts.Flush(scope);
+        if (CrossStopCache.Enabled)
+            CrossStopCache.RecordFlush(ProcessedData.Epoch, scope.ToString(), scope.ToString(), null);
     }
 }

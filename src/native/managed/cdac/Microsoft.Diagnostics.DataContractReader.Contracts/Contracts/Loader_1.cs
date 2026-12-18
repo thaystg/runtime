@@ -11,7 +11,7 @@ using System.Diagnostics.CodeAnalysis;
 
 namespace Microsoft.Diagnostics.DataContractReader.Contracts;
 
-internal readonly struct Loader_1 : ILoader
+internal readonly struct Loader_1 : ILoader, ICrossStopContract
 {
     private const string DefaultDomainFriendlyName = "DefaultDomain";
     private const uint ASSEMBLY_NOTIFYFLAGS_PROFILER_NOTIFIED = 0x1; // Assembly Notify Flag for profiler notification
@@ -46,9 +46,121 @@ internal readonly struct Loader_1 : ILoader
 
     private readonly Target _target;
 
+    // Cross-stop cache only (CrossStopCache.Enabled): module name strings by (module, kind), with the string's target
+    // address and byte length for write eviction and the stop in which the entry was last checked.
+    private readonly Dictionary<(TargetPointer Module, int Kind), (string Value, ulong Address, ulong Length, int Epoch)> _moduleStrings = [];
+
+    // Kinds for _moduleStrings.
+    private const int SimpleNameKind = 0;
+    private const int PathKind = 1;
+    private const int FileNameKind = 2;
+
     internal Loader_1(Target target)
     {
         _target = target;
+    }
+
+    public void Flush(FlushScope scope)
+    {
+        if (scope == FlushScope.ForwardExecution && CrossStopCache.Enabled)
+        {
+            // Keep a module's names only while its module data is kept (loaded, non-dynamic, assembly kept).
+            List<(TargetPointer, int)> drop = [];
+            foreach ((TargetPointer Module, int Kind) key in _moduleStrings.Keys)
+            {
+                if (!_target.ProcessedData.IsKeptAcrossStops<Data.Module>(key.Module))
+                    drop.Add(key);
+            }
+
+            foreach ((TargetPointer, int) key in drop)
+                _moduleStrings.Remove(key);
+
+            CrossStopCache.RecordKept("loader.moduleStrings", _moduleStrings.Count);
+            return;
+        }
+
+        _moduleStrings.Clear();
+    }
+
+    void ICrossStopContract.EvictRange(ulong address, ulong size)
+    {
+        ulong end = address + Math.Max(size, 1);
+        ulong moduleSize = _target.GetTypeInfo(DataType.Module).Size ?? (ulong)(32 * _target.PointerSize);
+        List<(TargetPointer, int)> evict = [];
+        foreach (KeyValuePair<(TargetPointer Module, int Kind), (string Value, ulong Address, ulong Length, int Epoch)> pair in _moduleStrings)
+        {
+            bool overlapsString = pair.Value.Address < end && address < pair.Value.Address + pair.Value.Length;
+            bool overlapsModule = pair.Key.Module.Value < end && address < pair.Key.Module.Value + moduleSize;
+            if (overlapsString || overlapsModule)
+                evict.Add(pair.Key);
+        }
+
+        foreach ((TargetPointer, int) key in evict)
+            _moduleStrings.Remove(key);
+    }
+
+    private static T CreateUncached<T>(Target target, TargetPointer address) where T : IData<T> => T.Create(target, address);
+
+    private string GetModuleString(ModuleHandle handle, int kind)
+    {
+        if (!CrossStopCache.Enabled)
+            return ReadModuleString(handle, kind, out _, out _);
+
+        int epoch = _target.ProcessedData.Epoch;
+        if (_moduleStrings.TryGetValue((handle.Address, kind), out (string Value, ulong Address, ulong Length, int Epoch) cached))
+        {
+            if (CrossStopCache.Verify && cached.Epoch != epoch)
+            {
+                _moduleStrings[(handle.Address, kind)] = (cached.Value, cached.Address, cached.Length, epoch);
+                string fresh;
+                string? previous = CrossStopCache.EnterPhase("verify");
+                try
+                {
+                    fresh = ReadModuleString(handle, kind, out _, out _, fresh: true);
+                }
+                finally
+                {
+                    CrossStopCache.ExitPhase(previous);
+                }
+
+                CrossStopCache.RecordVerify(epoch, "contract", "loader.moduleString", handle.Address, kind switch { SimpleNameKind => "SimpleName", PathKind => "Path", _ => "FileName" }, 0,
+                    cached.Value, fresh, fresh == cached.Value);
+            }
+
+            return cached.Value;
+        }
+
+        string value = ReadModuleString(handle, kind, out ulong stringAddress, out ulong length);
+        _moduleStrings[(handle.Address, kind)] = (value, stringAddress, length, epoch);
+        return value;
+    }
+
+    private string ReadModuleString(ModuleHandle handle, int kind, out ulong address, out ulong length, bool fresh = false)
+    {
+        // Verify reads bypass the (possibly kept) cached module data.
+        Data.Module module = fresh
+            ? CreateUncached<Data.Module>(_target, handle.Address)
+            : _target.ProcessedData.GetOrAdd<Data.Module>(handle.Address);
+        TargetPointer pointer = kind switch
+        {
+            SimpleNameKind => module.SimpleName,
+            PathKind => module.Path,
+            _ => module.FileName,
+        };
+        address = pointer.Value;
+        if (pointer == TargetPointer.Null)
+        {
+            length = 0;
+            return string.Empty;
+        }
+
+        string value = kind == SimpleNameKind
+            ? _target.ReadUtf8String(pointer, strict: true)
+            : _target.ReadUtf16String(pointer);
+        length = kind == SimpleNameKind
+            ? (ulong)System.Text.Encoding.UTF8.GetByteCount(value) + 1
+            : ((ulong)value.Length + 1) * 2;
+        return value;
     }
 
     ModuleHandle ILoader.GetModuleHandleFromModulePtr(TargetPointer modulePointer)
@@ -80,10 +192,6 @@ internal readonly struct Loader_1 : ILoader
 
         foreach (TargetPointer pAssembly in arrayList.Elements)
         {
-            // AppDomain::RemoveAssembly leaves an empty slot when an assembly is unloaded
-            if (pAssembly == TargetPointer.Null)
-                continue;
-
             Data.Assembly assembly = _target.ProcessedData.GetOrAdd<Data.Assembly>(pAssembly);
 
             // following logic is based on AppDomain::AssemblyIterator::Next_Unlocked in appdomain.cpp
@@ -99,7 +207,7 @@ internal readonly struct Loader_1 : ILoader
                 continue;
             }
 
-            if ((assembly.NotifyFlags & ASSEMBLY_NOTIFYFLAGS_PROFILER_NOTIFIED) != 0 && iterationFlags.HasFlag(AssemblyIterationFlags.IncludeAvailableToProfilers))
+            if ((assembly.NotifyFlags & ASSEMBLY_NOTIFYFLAGS_PROFILER_NOTIFIED) != 0 && !iterationFlags.HasFlag(AssemblyIterationFlags.IncludeAvailableToProfilers))
             {
                 // The assembly has reached the state at which we would notify profilers,
                 // and we're supposed to include such assemblies in the enumeration. So
@@ -313,11 +421,11 @@ internal readonly struct Loader_1 : ILoader
 
         if (webcilHeader.VersionMajor != 0 && webcilHeader.VersionMajor != 1)
             throw new InvalidOperationException("Unsupported Webcil version.");
-        TargetPointer sectionTableBase = headerBase + webcilHeader.Size; // See docs/design/features/webcil.md
+        TargetPointer sectionTableBase = headerBase + webcilHeader.Size; // See docs/design/mono/webcil.md
 
         for (int i = 0; i < numSections; i++)
         {
-            TargetPointer sectionPtr = sectionTableBase + (uint)(i * (int)16); // See docs/design/features/webcil.md
+            TargetPointer sectionPtr = sectionTableBase + (uint)(i * (int)16); // See docs/design/mono/webcil.md
             Data.WebcilSectionHeader section = _target.ProcessedData.GetOrAdd<Data.WebcilSectionHeader>(sectionPtr);
 
             uint rvaUnsigned = (uint)rva;
@@ -374,7 +482,7 @@ internal readonly struct Loader_1 : ILoader
         return true;
     }
 
-    IEnumerable<TargetPointer> ILoader.GetAvailableTypeParams(ModuleHandle handle, uint? hash)
+    IEnumerable<TargetPointer> ILoader.GetAvailableTypeParams(ModuleHandle handle)
     {
         Data.Module module = _target.ProcessedData.GetOrAdd<Data.Module>(handle.Address);
 
@@ -382,10 +490,19 @@ internal readonly struct Loader_1 : ILoader
             return [];
 
         EETypeHashTable typeHashTable = _target.ProcessedData.GetOrAdd<EETypeHashTable>(module.AvailableTypeParams);
-        IEnumerable<EETypeHashTable.Entry> entries = hash is uint hashValue
-            ? typeHashTable.Lookup(hashValue)
-            : typeHashTable.Entries;
-        return entries.Select(entry => entry.TypeHandle);
+        return typeHashTable.Entries.Select(entry => entry.TypeHandle);
+    }
+
+    IEnumerable<TargetPointer> ILoader.GetAvailableTypeParams(ModuleHandle handle, uint hash)
+    {
+        Data.Module module = _target.ProcessedData.GetOrAdd<Data.Module>(handle.Address);
+        if (module.AvailableTypeParams == TargetPointer.Null)
+            yield break;
+
+        Target.TypeInfo type = _target.GetTypeInfo(DataType.EETypeHashTable);
+        DacEnumerableHash table = new(_target, module.AvailableTypeParams, type);
+        foreach (TargetPointer entry in table.Lookup(hash))
+            yield return new EETypeHashTable.Entry(_target.ReadPointer(entry)).TypeHandle;
     }
 
     IEnumerable<TargetPointer> ILoader.GetInstantiatedMethods(ModuleHandle handle)
@@ -479,32 +596,11 @@ internal readonly struct Loader_1 : ILoader
         return module.ReadyToRunInfo != TargetPointer.Null;
     }
 
-    string ILoader.GetSimpleName(ModuleHandle handle)
-    {
-        Data.Module module = _target.ProcessedData.GetOrAdd<Data.Module>(handle.Address);
-        return module.SimpleName != TargetPointer.Null
-            ? _target.ReadUtf8String(module.SimpleName, strict: true)
-            : string.Empty;
-    }
+    string ILoader.GetSimpleName(ModuleHandle handle) => GetModuleString(handle, SimpleNameKind);
 
-    string ILoader.GetPath(ModuleHandle handle)
-    {
-        Data.Module module = _target.ProcessedData.GetOrAdd<Data.Module>(handle.Address);
-        if (GetFlags(module).HasFlag(ModuleFlags.ReflectionEmit) || ((ILoader)this).IsProbeExtensionResultValid(handle))
-            return string.Empty;
+    string ILoader.GetPath(ModuleHandle handle) => GetModuleString(handle, PathKind);
 
-        return module.Path != TargetPointer.Null
-            ? _target.ReadUtf16String(module.Path)
-            : string.Empty;
-    }
-
-    string ILoader.GetFileName(ModuleHandle handle)
-    {
-        Data.Module module = _target.ProcessedData.GetOrAdd<Data.Module>(handle.Address);
-        return module.FileName != TargetPointer.Null
-            ? _target.ReadUtf16String(module.FileName)
-            : string.Empty;
-    }
+    string ILoader.GetFileName(ModuleHandle handle) => GetModuleString(handle, FileNameKind);
 
     bool ILoader.GetFileHeadersInfo(ModuleHandle handle, out uint timeStamp, out uint imageSize)
     {

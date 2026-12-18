@@ -164,7 +164,7 @@ internal sealed class CallingConvention_1 : ICallingConvention
 
         CdacTypeHandle returnType = new CdacTypeHandle(methodSig.ReturnType, _target, this);
 
-        TransitionBlock transitionBlock = BuildTransitionBlock();
+        TransitionBlock transitionBlock = BuildTransitionBlock(runtimeInfo);
 
         CallingConventions callingConventions = hasThis
             ? CallingConventions.ManagedInstance
@@ -311,9 +311,8 @@ internal sealed class CallingConvention_1 : ICallingConvention
         return new ArgumentLayout(arguments, cbStackPop);
     }
 
-    private TransitionBlock BuildTransitionBlock()
+    private static TransitionBlock BuildTransitionBlock(IRuntimeInfo runtimeInfo)
     {
-        IRuntimeInfo runtimeInfo = _target.Contracts.RuntimeInfo;
         RuntimeInfoArchitecture arch = runtimeInfo.GetTargetArchitecture();
         RuntimeInfoOperatingSystem os = runtimeInfo.GetTargetOperatingSystem();
 
@@ -325,9 +324,7 @@ internal sealed class CallingConvention_1 : ICallingConvention
             RuntimeInfoArchitecture.Arm64 => Internal.TypeSystem.TargetArchitecture.ARM64,
             RuntimeInfoArchitecture.LoongArch64 => Internal.TypeSystem.TargetArchitecture.LoongArch64,
             RuntimeInfoArchitecture.RiscV64 => Internal.TypeSystem.TargetArchitecture.RiscV64,
-            RuntimeInfoArchitecture.Wasm => _target.PointerSize == sizeof(ulong)
-                ? Internal.TypeSystem.TargetArchitecture.Wasm64
-                : Internal.TypeSystem.TargetArchitecture.Wasm32,
+            RuntimeInfoArchitecture.Wasm => Internal.TypeSystem.TargetArchitecture.Wasm32,
             _ => throw new NotSupportedException($"Unsupported architecture: {arch}"),
         };
 
@@ -360,6 +357,7 @@ internal sealed class CallingConvention_1 : ICallingConvention
     // =====================================================================
 
     private const int MaxGCRefMapBlobLength = 252;
+    private const int MaxByRefLikeRecursionDepth = 16;
 
     private byte[]? ComputeArgGCRefMapBlobCore(MethodDescHandle methodDesc)
     {
@@ -370,7 +368,7 @@ internal sealed class CallingConvention_1 : ICallingConvention
         bool isX86 = arch is RuntimeInfoArchitecture.X86;
 
         int pointerSize = _target.PointerSize;
-        TransitionBlock tb = BuildTransitionBlock();
+        TransitionBlock tb = BuildTransitionBlock(runtimeInfo);
 
         SortedDictionary<int, GCRefMapToken> tokens = new();
         ArgumentLayout enumeration = GetArgumentLayout(methodDesc);
@@ -458,13 +456,27 @@ internal sealed class CallingConvention_1 : ICallingConvention
 
                             if (arg.IsByRefLikeStruct)
                             {
-                                ITypeHandle layoutType =
-                                    arg.TypeInfo.ExactTypeHandle ?? arg.TypeInfo.GenericTypeDefinition
-                                    ?? throw new NotImplementedException("Runtime layout is unavailable for a byref-like argument.");
-                                // An exact argument map must not omit byrefs in unresolved nested fields.
-                                ByRefPointerOffsetsReporter reporter = new(_target, allowPartialResults: false);
-                                foreach (ulong offset in reporter.Find(layoutType))
-                                    tokens[checked(arg.Offset + (int)offset)] = GCRefMapToken.Interior;
+                                // ByRefLike value type (Span<T>, ReadOnlySpan<T>,
+                                // ByteRef, any ref struct). Mirrors the runtime's
+                                // ByRefPointerOffsetsReporter (siginfo.cpp): walk
+                                // the type's instance fields and emit INTERIOR
+                                // for each ELEMENT_TYPE_BYREF field at its
+                                // in-struct offset. ELEMENT_TYPE_PTR / IntPtr /
+                                // void* fields are explicitly NOT reported
+                                // (so QCallTypeHandle, ObjectHandleOnStack,
+                                // StringHandleOnStack contribute nothing).
+                                //
+                                // For uncached generic instantiations (Span<int>
+                                // whose closed MT isn't loaded), the field
+                                // layout lives on the open generic (Span<T>).
+                                // The byref/ptr distinction is preserved at the
+                                // FieldDesc level regardless of which T closes
+                                // the type.
+                                EmitByRefLikeInterior(
+                                    rts,
+                                    arg.TypeInfo,
+                                    arg.Offset,
+                                    tokens);
                                 emitted = true;
                             }
 
@@ -536,7 +548,6 @@ internal sealed class CallingConvention_1 : ICallingConvention
         }
 
         GCRefMapEncoder enc = default;
-        bool legacyTokens = GCRefMapDecoder.UsesLegacyTokens(_target);
         if (isX86)
             enc.WriteStackPop(enumeration.CbStackPop / (uint)pointerSize);
 
@@ -545,9 +556,7 @@ internal sealed class CallingConvention_1 : ICallingConvention
             int offset = tb.OffsetFromGCRefMapPos(pos);
             if (tokens.TryGetValue(offset, out GCRefMapToken token) && token != GCRefMapToken.Skip)
             {
-                byte encodedToken = legacyTokens && token is GCRefMapToken.VASigCookie
-                    ? GCRefMapDecoder.LegacyVASigCookie : (byte)token;
-                enc.WriteToken((uint)pos, encodedToken);
+                enc.WriteToken((uint)pos, (byte)token);
                 if (enc.Length > MaxGCRefMapBlobLength)
                     return null;
             }
@@ -598,6 +607,103 @@ internal sealed class CallingConvention_1 : ICallingConvention
         catch
         {
             return GenericContextLoc.None;
+        }
+    }
+
+    // Mirror of runtime ByRefPointerOffsetsReporter (siginfo.cpp): walk the
+    // instance fields of a ByRefLike value type and emit one INTERIOR token
+    // per ELEMENT_TYPE_BYREF field at its offset within the unboxed struct
+    // (so absolute offset is baseOffset + fieldOffset). Recurses into nested
+    // ByRefLike value-type fields. ELEMENT_TYPE_PTR / IntPtr / void* fields
+    // are deliberately skipped to match runtime behavior for QCall-style
+    // handle wrappers.
+    private void EmitByRefLikeInterior(
+        IRuntimeTypeSystem rts,
+        SignatureTypeInfo byRefLikeType,
+        int baseOffset,
+        SortedDictionary<int, GCRefMapToken> tokens)
+    {
+        // Bound recursion just in case the data is corrupt / cycles in a dump.
+        EmitByRefLikeInteriorRecursive(
+            rts,
+            byRefLikeType,
+            baseOffset,
+            tokens,
+            depth: 0);
+    }
+
+    private void EmitByRefLikeInteriorRecursive(
+        IRuntimeTypeSystem rts,
+        SignatureTypeInfo byRefLikeType,
+        int baseOffset,
+        SortedDictionary<int, GCRefMapToken> tokens,
+        int depth)
+    {
+        if (depth > MaxByRefLikeRecursionDepth)
+            return;
+
+        ITypeHandle? layoutType = byRefLikeType.ExactTypeHandle ?? byRefLikeType.GenericTypeDefinition;
+        if (layoutType is null)
+            return;
+
+        IEnumerable<TargetPointer> fieldDescs;
+        try
+        {
+            fieldDescs = rts.GetFieldDescList(layoutType);
+        }
+        catch
+        {
+            return;
+        }
+
+        foreach (TargetPointer fdPtr in fieldDescs)
+        {
+            bool isStatic;
+            CorElementType fieldType;
+            uint fieldOffset;
+            try
+            {
+                isStatic = rts.IsFieldDescStatic(fdPtr);
+                if (isStatic)
+                    continue;
+                fieldType = rts.GetFieldDescType(fdPtr);
+                fieldOffset = rts.GetFieldDescOffset(fdPtr, fieldDef: null);
+            }
+            catch
+            {
+                continue;
+            }
+
+            int absOffset = baseOffset + (int)fieldOffset;
+
+            if (fieldType == CorElementType.Byref)
+            {
+                tokens[absOffset] = GCRefMapToken.Interior;
+            }
+            else if (fieldType == CorElementType.ValueType)
+            {
+                SignatureTypeInfo nestedType;
+                try
+                {
+                    nestedType = GetFieldTypeInfo(fdPtr, byRefLikeType);
+                }
+                catch
+                {
+                    continue;
+                }
+
+                ITypeHandle? nestedProbe =
+                    nestedType.ExactTypeHandle ?? nestedType.GenericTypeDefinition;
+                if (nestedProbe is null || !rts.IsByRefLike(nestedProbe))
+                    continue;
+
+                EmitByRefLikeInteriorRecursive(
+                    rts,
+                    nestedType,
+                    absOffset,
+                    tokens,
+                    depth + 1);
+            }
         }
     }
 
