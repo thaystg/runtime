@@ -6,5 +6,6 @@ namespace Microsoft.Diagnostics.DataContractReader.Data;
 [CdacType(nameof(DataType.VirtualIPRangeSection))]
 internal sealed partial class VirtualIPRangeSection : IData<VirtualIPRangeSection>
 {
+    [FieldAddress] public partial TargetPointer RangeSection { get; }
     [Field] public partial TargetPointer Next { get; }
 }

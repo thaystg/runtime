@@ -192,6 +192,10 @@ internal readonly struct Loader_1 : ILoader, ICrossStopContract
 
         foreach (TargetPointer pAssembly in arrayList.Elements)
         {
+            // AppDomain::RemoveAssembly leaves an empty slot when an assembly is unloaded
+            if (pAssembly == TargetPointer.Null)
+                continue;
+
             Data.Assembly assembly = _target.ProcessedData.GetOrAdd<Data.Assembly>(pAssembly);
 
             // following logic is based on AppDomain::AssemblyIterator::Next_Unlocked in appdomain.cpp
@@ -207,7 +211,7 @@ internal readonly struct Loader_1 : ILoader, ICrossStopContract
                 continue;
             }
 
-            if ((assembly.NotifyFlags & ASSEMBLY_NOTIFYFLAGS_PROFILER_NOTIFIED) != 0 && !iterationFlags.HasFlag(AssemblyIterationFlags.IncludeAvailableToProfilers))
+            if ((assembly.NotifyFlags & ASSEMBLY_NOTIFYFLAGS_PROFILER_NOTIFIED) != 0 && iterationFlags.HasFlag(AssemblyIterationFlags.IncludeAvailableToProfilers))
             {
                 // The assembly has reached the state at which we would notify profilers,
                 // and we're supposed to include such assemblies in the enumeration. So
@@ -421,11 +425,11 @@ internal readonly struct Loader_1 : ILoader, ICrossStopContract
 
         if (webcilHeader.VersionMajor != 0 && webcilHeader.VersionMajor != 1)
             throw new InvalidOperationException("Unsupported Webcil version.");
-        TargetPointer sectionTableBase = headerBase + webcilHeader.Size; // See docs/design/mono/webcil.md
+        TargetPointer sectionTableBase = headerBase + webcilHeader.Size; // See docs/design/features/webcil.md
 
         for (int i = 0; i < numSections; i++)
         {
-            TargetPointer sectionPtr = sectionTableBase + (uint)(i * (int)16); // See docs/design/mono/webcil.md
+            TargetPointer sectionPtr = sectionTableBase + (uint)(i * (int)16); // See docs/design/features/webcil.md
             Data.WebcilSectionHeader section = _target.ProcessedData.GetOrAdd<Data.WebcilSectionHeader>(sectionPtr);
 
             uint rvaUnsigned = (uint)rva;
@@ -482,7 +486,7 @@ internal readonly struct Loader_1 : ILoader, ICrossStopContract
         return true;
     }
 
-    IEnumerable<TargetPointer> ILoader.GetAvailableTypeParams(ModuleHandle handle)
+    IEnumerable<TargetPointer> ILoader.GetAvailableTypeParams(ModuleHandle handle, uint? hash)
     {
         Data.Module module = _target.ProcessedData.GetOrAdd<Data.Module>(handle.Address);
 
@@ -490,19 +494,10 @@ internal readonly struct Loader_1 : ILoader, ICrossStopContract
             return [];
 
         EETypeHashTable typeHashTable = _target.ProcessedData.GetOrAdd<EETypeHashTable>(module.AvailableTypeParams);
-        return typeHashTable.Entries.Select(entry => entry.TypeHandle);
-    }
-
-    IEnumerable<TargetPointer> ILoader.GetAvailableTypeParams(ModuleHandle handle, uint hash)
-    {
-        Data.Module module = _target.ProcessedData.GetOrAdd<Data.Module>(handle.Address);
-        if (module.AvailableTypeParams == TargetPointer.Null)
-            yield break;
-
-        Target.TypeInfo type = _target.GetTypeInfo(DataType.EETypeHashTable);
-        DacEnumerableHash table = new(_target, module.AvailableTypeParams, type);
-        foreach (TargetPointer entry in table.Lookup(hash))
-            yield return new EETypeHashTable.Entry(_target.ReadPointer(entry)).TypeHandle;
+        IEnumerable<EETypeHashTable.Entry> entries = hash is uint hashValue
+            ? typeHashTable.Lookup(hashValue)
+            : typeHashTable.Entries;
+        return entries.Select(entry => entry.TypeHandle);
     }
 
     IEnumerable<TargetPointer> ILoader.GetInstantiatedMethods(ModuleHandle handle)
@@ -598,7 +593,14 @@ internal readonly struct Loader_1 : ILoader, ICrossStopContract
 
     string ILoader.GetSimpleName(ModuleHandle handle) => GetModuleString(handle, SimpleNameKind);
 
-    string ILoader.GetPath(ModuleHandle handle) => GetModuleString(handle, PathKind);
+    string ILoader.GetPath(ModuleHandle handle)
+    {
+        Data.Module module = _target.ProcessedData.GetOrAdd<Data.Module>(handle.Address);
+        if (GetFlags(module).HasFlag(ModuleFlags.ReflectionEmit) || ((ILoader)this).IsProbeExtensionResultValid(handle))
+            return string.Empty;
+
+        return GetModuleString(handle, PathKind);
+    }
 
     string ILoader.GetFileName(ModuleHandle handle) => GetModuleString(handle, FileNameKind);
 

@@ -26,17 +26,14 @@ public sealed unsafe partial class DacDbiImpl
         return numArgs;
     }
 
-    internal static NativeVarInfo ConvertToNativeVarInfo(
-        DebugVarInfo varInfo,
-        RuntimeInfoArchitecture targetArchitecture = RuntimeInfoArchitecture.Unknown,
-        Architecture dbiArchitecture = default)
+    internal static NativeVarInfo ConvertToNativeVarInfo(DebugVarInfo varInfo)
     {
         NativeVarInfo nvi = default;
         nvi.startOffset = varInfo.StartOffset;
         nvi.endOffset = varInfo.EndOffset;
         nvi.callReturnValueILOffset = varInfo.CallReturnValueILOffset;
         nvi.varNumber = varInfo.VarNumber;
-        nvi.loc = ConvertToVarLoc(varInfo, targetArchitecture, dbiArchitecture);
+        nvi.loc = ConvertToVarLoc(varInfo);
         return nvi;
     }
 
@@ -49,10 +46,7 @@ public sealed unsafe partial class DacDbiImpl
         return nativeMapping;
     }
 
-    internal static VarLoc ConvertToVarLoc(
-        DebugVarInfo varInfo,
-        RuntimeInfoArchitecture targetArchitecture = RuntimeInfoArchitecture.Unknown,
-        Architecture dbiArchitecture = default)
+    internal static VarLoc ConvertToVarLoc(DebugVarInfo varInfo)
     {
         VarLoc loc = default;
         loc.vlType = (varInfo.Kind, varInfo.IsByRef, varInfo.IsFloatingPoint) switch
@@ -77,7 +71,7 @@ public sealed unsafe partial class DacDbiImpl
                 loc.vlrReg = varInfo.Register;
                 break;
             case DebugVarLocKind.Stack:
-                loc.vlsBaseReg = NormalizeStackBaseRegister(varInfo.BaseRegister, targetArchitecture, dbiArchitecture);
+                loc.vlsBaseReg = varInfo.BaseRegister;
                 loc.vlsOffset = varInfo.StackOffset;
                 break;
             case DebugVarLocKind.RegisterRegister:
@@ -86,16 +80,16 @@ public sealed unsafe partial class DacDbiImpl
                 break;
             case DebugVarLocKind.RegisterStack:
                 loc.vlrsReg = varInfo.Register;
-                loc.vlrssBaseReg = NormalizeStackBaseRegister(varInfo.BaseRegister2, targetArchitecture, dbiArchitecture);
+                loc.vlrssBaseReg = varInfo.BaseRegister2;
                 loc.vlrssOffset = varInfo.StackOffset2;
                 break;
             case DebugVarLocKind.StackRegister:
-                loc.vlsrsBaseReg = NormalizeStackBaseRegister(varInfo.BaseRegister, targetArchitecture, dbiArchitecture);
+                loc.vlsrsBaseReg = varInfo.BaseRegister;
                 loc.vlsrsOffset = varInfo.StackOffset;
                 loc.vlsrReg = varInfo.Register;
                 break;
             case DebugVarLocKind.DoubleStack:
-                loc.vlsBaseReg = NormalizeStackBaseRegister(varInfo.BaseRegister, targetArchitecture, dbiArchitecture);
+                loc.vlsBaseReg = varInfo.BaseRegister;
                 loc.vlsOffset = varInfo.StackOffset;
                 break;
             case DebugVarLocKind.FloatingPointStack:
@@ -107,25 +101,6 @@ public sealed unsafe partial class DacDbiImpl
         }
 
         return loc;
-    }
-
-    private static uint NormalizeStackBaseRegister(
-        uint register,
-        RuntimeInfoArchitecture targetArchitecture,
-        Architecture dbiArchitecture)
-    {
-        const uint WasmFramePointerRegister = 0;
-
-        if (targetArchitecture != RuntimeInfoArchitecture.Wasm || register != WasmFramePointerRegister)
-            return register;
-
-        return dbiArchitecture switch
-        {
-            Architecture.X86 or Architecture.X64 => 5,
-            Architecture.Arm => 11,
-            Architecture.Arm64 => 29,
-            _ => throw new PlatformNotSupportedException($"WASM debugging is not supported by a DBI running on {dbiArchitecture}."),
-        };
     }
 
     // Converts cDAC Contracts.SourceTypes to native ICorDebugInfo::SourceTypes values.
