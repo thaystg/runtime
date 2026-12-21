@@ -1306,8 +1306,55 @@ public unsafe class DacDbiImplTests
 
     private delegate void GetMethodRegionInfoCallback(CodeBlockHandle handle, out uint hotSize, out TargetPointer coldStart, out uint coldSize);
 
+    [UnmanagedCallersOnly]
+    private static void CountNativeVarInfo(NativeVarInfo* info, void* data)
+        => (*(int*)data)++;
+
+    [Theory]
+    [InlineData(0, unchecked((int)0x80131C3B))]
+    [InlineData(1, unchecked((int)0x80131509))]
+    [InlineData(2, unchecked((int)0x80070005))]
+    public void GetNativeCodeSequencePointsAndVarInfo_MissingDebugInfo(int scenario, int expected)
+    {
+        TargetCodePointer code = new(0x80010255);
+        Mock<IDebugInfo> debugInfo = new();
+        debugInfo.Setup(d => d.HasDebugInfo(code)).Returns(false);
+        Mock<IExecutionManager> executionManager = new();
+        if (scenario == 2)
+            executionManager.Setup(e => e.GetCodeBlockHandle(code)).Throws(new COMException("Read failed", expected));
+        else
+            executionManager.Setup(e => e.GetCodeBlockHandle(code))
+                .Returns(scenario == 0 ? new CodeBlockHandle(new TargetPointer(code.Value)) : null);
+        Target target = new TestPlaceholderTarget.Builder(new() { IsLittleEndian = true, Is64Bit = false })
+            .AddMockContract(debugInfo)
+            .AddMockContract(executionManager)
+            .Build();
+        DacDbiImpl dacDbi = new(target, legacyObj: null, new());
+        int callbacks = 0;
+
+        int hr = dacDbi.GetNativeCodeSequencePointsAndVarInfo(
+            1, code.Value, Interop.BOOL.TRUE, null, &CountNativeVarInfo, null, (nint)(&callbacks));
+
+        Assert.Equal(expected, hr);
+        Assert.Equal(0, callbacks);
+    }
+
     private static ulong AsClrDataAddress(MockTarget.Architecture arch, ulong address)
         => arch.Is64Bit ? address : unchecked((ulong)(long)(int)address);
+
+    [Fact]
+    public void GetNativeCodeInfoForAddr_RejectsOutOfRange32BitAddress()
+    {
+        Target target = new TestPlaceholderTarget.Builder(new() { IsLittleEndian = true, Is64Bit = false })
+            .AddGlobals((Constants.Globals.CorDBDefaultEnCFunctionVersion, CorDBDefaultEnCFunctionVersion))
+            .Build();
+        DacDbiImpl dacDbi = new(target, legacyObj: null, new());
+        NativeCodeFunctionData data = default;
+
+        int hr = dacDbi.GetNativeCodeInfoForAddr(0x1_80010255, &data, null, null);
+
+        Assert.Equal(unchecked((int)0x80131502), hr);
+    }
 
     private static DacDbiImpl CreateNativeCodeDacDbi(
         MockTarget.Architecture arch,
@@ -1503,12 +1550,12 @@ public unsafe class DacDbiImplTests
         int hr = dacDbi.GetNativeCodeInfo(Assembly, MethodToken, &result);
 
         Assert.Equal(System.HResults.S_OK, hr);
-        Assert.Equal(AsClrDataAddress(arch, nativeCode.Value), result.hotRegion.pAddress);
+        Assert.Equal(nativeCode.Value, result.hotRegion.pAddress);
         Assert.Equal(0x40u, result.hotRegion.cbSize);
-        Assert.Equal(AsClrDataAddress(arch, 0xf0006800), result.coldRegion.pAddress);
+        Assert.Equal(0xf0006800ul, result.coldRegion.pAddress);
         Assert.Equal(0x20u, result.coldRegion.cbSize);
         Assert.Equal(Interop.BOOL.FALSE, result.isInstantiatedGeneric);
-        Assert.Equal(AsClrDataAddress(arch, asyncVariant.Value), result.vmNativeCodeMethodDescToken);
+        Assert.Equal(asyncVariant.Value, result.vmNativeCodeMethodDescToken);
         Assert.Equal(4ul, result.encVersion);
     }
 
@@ -1599,17 +1646,17 @@ public unsafe class DacDbiImplTests
         NativeCodeFunctionData result;
         ulong vmModule;
         uint functionToken;
-        int hr = dacDbi.GetNativeCodeInfoForAddr(AsClrDataAddress(arch, CodeAddress), &result, &vmModule, &functionToken);
+        int hr = dacDbi.GetNativeCodeInfoForAddr(CodeAddress, &result, &vmModule, &functionToken);
 
         Assert.Equal(System.HResults.S_OK, hr);
-        Assert.Equal(AsClrDataAddress(arch, codeStart.Value), result.hotRegion.pAddress);
+        Assert.Equal(codeStart.Value, result.hotRegion.pAddress);
         Assert.Equal(0x40u, result.hotRegion.cbSize);
-        Assert.Equal(AsClrDataAddress(arch, 0xf0006800), result.coldRegion.pAddress);
+        Assert.Equal(0xf0006800ul, result.coldRegion.pAddress);
         Assert.Equal(0x20u, result.coldRegion.cbSize);
         Assert.Equal(Interop.BOOL.FALSE, result.isInstantiatedGeneric);
-        Assert.Equal(AsClrDataAddress(arch, methodDesc.Value), result.vmNativeCodeMethodDescToken);
+        Assert.Equal(methodDesc.Value, result.vmNativeCodeMethodDescToken);
         Assert.Equal(7ul, result.encVersion);
-        Assert.Equal(AsClrDataAddress(arch, module.Value), vmModule);
+        Assert.Equal(module.Value, vmModule);
         Assert.Equal(MethodToken, functionToken);
     }
 

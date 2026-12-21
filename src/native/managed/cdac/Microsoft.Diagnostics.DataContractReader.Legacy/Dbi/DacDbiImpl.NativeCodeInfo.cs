@@ -147,7 +147,8 @@ public sealed unsafe partial class DacDbiImpl
             dacHandle.Free();
         }
 
-        Debug.ValidateHResult(hr, hrLocal);
+        // The native DAC reports E_FAIL when a valid method has no debug information.
+        Debug.ValidateHResult(hr == CorDbgSymbolsNotAvailable && hrLocal == HResults.E_FAIL ? HResults.E_FAIL : hr, hrLocal);
         if (hr == HResults.S_OK)
         {
             if (pFixedArgCount != null)

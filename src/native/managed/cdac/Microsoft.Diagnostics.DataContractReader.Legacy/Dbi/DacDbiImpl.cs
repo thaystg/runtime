@@ -24,6 +24,7 @@ namespace Microsoft.Diagnostics.DataContractReader.Legacy;
 public sealed unsafe partial class DacDbiImpl : IDacDbiInterface
 {
     private const uint DefaultAppDomainId = 1;
+    private const int CorDbgSymbolsNotAvailable = unchecked((int)0x80131C3B);
 
     private readonly Lock _apiLock;
     private readonly Target _target;
@@ -1696,7 +1697,9 @@ public sealed unsafe partial class DacDbiImpl : IDacDbiInterface
             bool hasDebugInfo = debugInfo.HasDebugInfo(codePointer);
             if (!hasDebugInfo && (fpVarInfoCallback != null || fpSeqPointCallback != null))
             {
-                hr = HResults.E_FAIL;
+                if (_target.Contracts.ExecutionManager.GetCodeBlockHandle(codePointer) is null)
+                    throw new InvalidOperationException("Unable to find native code.");
+                hr = CorDbgSymbolsNotAvailable;
             }
 
             if (fpVarInfoCallback != null && hasDebugInfo)
@@ -2989,18 +2992,18 @@ public sealed unsafe partial class DacDbiImpl : IDacDbiInterface
                     }
                 }
 
-                pCodeInfo->vmNativeCodeMethodDescToken = methodDesc.ToClrDataAddress(_target);
+                pCodeInfo->vmNativeCodeMethodDescToken = methodDesc.Value;
                 TargetCodePointer nativeCode = rts.GetNativeCode(methodDescHandle);
                 if (nativeCode != TargetCodePointer.Null)
                 {
                     nativeCode = _target.Contracts.ExecutionManager.GetDiagnosticCodeStartFromEntryPoint(nativeCode);
-                    pCodeInfo->hotRegion.pAddress = nativeCode.ToAddress(_target).ToClrDataAddress(_target);
+                    pCodeInfo->hotRegion.pAddress = nativeCode.ToAddress(_target).Value;
 
                     IExecutionManager executionManager = _target.Contracts.ExecutionManager;
                     CodeBlockHandle codeBlock = executionManager.GetCodeBlockHandle(nativeCode)
                         ?? throw new InvalidOperationException("Unable to find native code.");
                     executionManager.GetMethodRegionInfo(codeBlock, out pCodeInfo->hotRegion.cbSize, out TargetPointer coldStart, out pCodeInfo->coldRegion.cbSize);
-                    pCodeInfo->coldRegion.pAddress = coldStart.ToClrDataAddress(_target);
+                    pCodeInfo->coldRegion.pAddress = coldStart.Value;
                     pCodeInfo->isInstantiatedGeneric = HasClassOrMethodInstantiation(rts, methodDescHandle)
                         ? Interop.BOOL.TRUE
                         : Interop.BOOL.FALSE;
@@ -3044,7 +3047,10 @@ public sealed unsafe partial class DacDbiImpl : IDacDbiInterface
             pCodeInfo->encVersion = CorDBDefaultEnCFunctionVersion;
             if (codeAddress != 0)
             {
-                TargetCodePointer code = ((ClrDataAddress)codeAddress).ToTargetCodePointer(_target);
+                // CORDB_ADDRESS uses zero-extension for 32-bit targets, unlike CLRDATA_ADDRESS.
+                if (_target.PointerSize == sizeof(uint) && codeAddress > uint.MaxValue)
+                    throw new ArgumentOutOfRangeException(nameof(codeAddress));
+                TargetCodePointer code = new(codeAddress);
                 try
                 {
                     code = _target.Contracts.ExecutionManager.GetDiagnosticCodeStartFromEntryPoint(code);
@@ -3058,11 +3064,11 @@ public sealed unsafe partial class DacDbiImpl : IDacDbiInterface
                 CodeBlockHandle codeBlock = executionManager.GetCodeBlockHandle(code)
                     ?? throw new InvalidOperationException("Unable to find native code.");
                 TargetPointer codeStart = executionManager.GetStartAddress(codeBlock);
-                pCodeInfo->hotRegion.pAddress = codeStart.ToClrDataAddress(_target);
+                pCodeInfo->hotRegion.pAddress = codeStart.Value;
                 try
                 {
                     executionManager.GetMethodRegionInfo(codeBlock, out pCodeInfo->hotRegion.cbSize, out TargetPointer coldStart, out pCodeInfo->coldRegion.cbSize);
-                    pCodeInfo->coldRegion.pAddress = coldStart.ToClrDataAddress(_target);
+                    pCodeInfo->coldRegion.pAddress = coldStart.Value;
                 }
                 catch (VirtualReadException)
                 {
@@ -3071,7 +3077,7 @@ public sealed unsafe partial class DacDbiImpl : IDacDbiInterface
                 TargetPointer methodDesc = executionManager.GetMethodDesc(codeBlock);
                 IRuntimeTypeSystem rts = _target.Contracts.RuntimeTypeSystem;
                 MethodDescHandle methodDescHandle = rts.GetMethodDescHandle(methodDesc);
-                pCodeInfo->vmNativeCodeMethodDescToken = methodDesc.ToClrDataAddress(_target);
+                pCodeInfo->vmNativeCodeMethodDescToken = methodDesc.Value;
                 pCodeInfo->isInstantiatedGeneric = HasClassOrMethodInstantiation(rts, methodDescHandle)
                     ? Interop.BOOL.TRUE
                     : Interop.BOOL.FALSE;
@@ -3089,7 +3095,7 @@ public sealed unsafe partial class DacDbiImpl : IDacDbiInterface
                 TargetPointer methodTable = rts.GetMethodTable(methodDescHandle);
                 TargetPointer module = rts.GetModule(rts.GetTypeHandle(methodTable));
                 if (pVmModule != null)
-                    *pVmModule = module.ToClrDataAddress(_target);
+                    *pVmModule = module.Value;
                 if (pFunctionToken != null)
                     *pFunctionToken = rts.GetMethodToken(methodDescHandle);
             }
