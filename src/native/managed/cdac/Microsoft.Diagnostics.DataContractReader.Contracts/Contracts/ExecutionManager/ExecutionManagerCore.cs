@@ -10,7 +10,7 @@ using Microsoft.Diagnostics.DataContractReader.Data;
 
 namespace Microsoft.Diagnostics.DataContractReader.Contracts;
 
-internal sealed partial class ExecutionManagerCore<T> : IExecutionManager, ICrossStopContract
+internal sealed partial class ExecutionManagerCore<T> : IExecutionManager
     where T : INibbleMap
 {
     internal readonly Target _target;
@@ -32,18 +32,6 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager, ICros
 
     // Mirrors INTERPRETER_CODE_POISON in src/coreclr/vm/method.hpp.
     private const ulong InterpreterCodePoison = 1;
-    // Cross-stop cache only (CrossStopCache.Enabled): range sections found by earlier lookups (positive results only;
-    // a miss always walks the map), and the stop in which each kept code info was last checked.
-    private readonly List<KeptRange> _keptRanges = [];
-    private readonly Dictionary<TargetPointer, int> _codeInfoEpochs = new();
-
-    private sealed class KeptRange(Data.RangeSection data, int epoch)
-    {
-        public Data.RangeSection Data { get; } = data;
-        public int Epoch { get; set; } = epoch;
-        public bool Contains(ulong address) => Data.RangeBegin.Value <= address && address < Data.RangeEndOpen.Value;
-    }
-
 
     public ExecutionManagerCore(Target target, TargetPointer topRangeSectionMapAddress)
     {
@@ -64,81 +52,9 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager, ICros
 
     public void Flush(FlushScope scope)
     {
-        _rangeSections.Clear();
-        if (scope == FlushScope.ForwardExecution && CrossStopCache.Enabled)
-        {
-            // Published code, its headers and its range sections do not change while the target runs.
-            CrossStopCache.RecordKept("em.codeInfos", _codeInfos.Count);
-            CrossStopCache.RecordKept("em.ranges", _keptRanges.Count);
-            return;
-        }
-
         _thePreStub.Clear();
         _codeInfos.Clear();
-        _keptRanges.Clear();
-        _codeInfoEpochs.Clear();
-    }
-
-    public void EvictRange(ulong address, ulong size)
-    {
         _rangeSections.Clear();
-        ulong end = address + Math.Max(size, 1);
-        ulong rangeSectionSize = _target.GetTypeInfo(DataType.RangeSection).Size ?? (ulong)(8 * _target.PointerSize);
-        _keptRanges.RemoveAll(range => range.Data.Address.Value < end && address < range.Data.Address.Value + rangeSectionSize);
-
-        // Code infos are keyed by code address; drop those inside the written range.
-        List<TargetPointer> evict = [];
-        foreach (TargetPointer key in _codeInfos.Keys)
-        {
-            if (address <= key.Value && key.Value < end)
-                evict.Add(key);
-        }
-
-        foreach (TargetPointer key in evict)
-        {
-            _codeInfos.Remove(key);
-            _codeInfoEpochs.Remove(key);
-        }
-    }
-
-    private RangeSection FindRange(TargetCodePointer address)
-    {
-        if (!CrossStopCache.Enabled)
-            return FindRangeSection(address);
-
-        int epoch = _target.ProcessedData.Epoch;
-        foreach (KeptRange kept in _keptRanges)
-        {
-            if (!kept.Contains(address.Value))
-                continue;
-
-            if (CrossStopCache.Verify && kept.Epoch != epoch)
-            {
-                kept.Epoch = epoch;
-                string? previous = CrossStopCache.EnterPhase("verify");
-                RangeSection fresh;
-                try
-                {
-                    fresh = RangeSection.Find(_target, _topRangeSectionMapAddress, _rangeSectionMapLookup, _virtualIPRangeListAddress, address);
-                }
-                finally
-                {
-                    CrossStopCache.ExitPhase(previous);
-                }
-
-                TargetPointer freshAddress = fresh.Data?.Address ?? TargetPointer.Null;
-                CrossStopCache.RecordVerify(epoch, "contract", "em.range", address.Value, "RangeSection", 0,
-                    $"0x{kept.Data.Address.Value:x}", $"0x{freshAddress.Value:x}", freshAddress == kept.Data.Address);
-            }
-
-            return new RangeSection(kept.Data);
-        }
-
-        RangeSection range = FindRangeSection(address);
-        if (range.Data is not null)
-            _keptRanges.Add(new KeptRange(range.Data, epoch));
-
-        return range;
     }
 
     // Note, because of RelativeOffset, this code info is per code pointer, not per method
@@ -402,7 +318,7 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager, ICros
 
     private CodeBlock? GetCodeBlock(TargetCodePointer jittedCodeAddress)
     {
-        RangeSection range = FindRange(jittedCodeAddress);
+        RangeSection range = FindRangeSection(jittedCodeAddress);
         if (range.Data == null)
         {
             return null;
@@ -420,21 +336,8 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager, ICros
     CodeBlockHandle? IExecutionManager.GetCodeBlockHandle(TargetCodePointer ip)
     {
         TargetPointer key = ip.AsTargetPointer; // FIXME: thumb bit. It's harmless (we potentialy have 2 cache entries per IP), but we should fix it
-        if (_codeInfos.TryGetValue(key, out CodeBlock? cached))
+        if (_codeInfos.ContainsKey(key))
         {
-            if (CrossStopCache.Verify)
-            {
-                string? previous = CrossStopCache.EnterPhase("verify");
-                try
-                {
-                    VerifyKeptCodeInfo(key, ip, cached);
-                }
-                finally
-                {
-                    CrossStopCache.ExitPhase(previous);
-                }
-            }
-
             return new CodeBlockHandle(key);
         }
         CodeBlock? info = GetCodeBlock(ip);
@@ -443,26 +346,7 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager, ICros
             return null;
         }
         _codeInfos.TryAdd(key, info);
-        if (CrossStopCache.Enabled)
-            _codeInfoEpochs[key] = _target.ProcessedData.Epoch;
-
         return new CodeBlockHandle(key);
-    }
-
-    private void VerifyKeptCodeInfo(TargetPointer key, TargetCodePointer ip, CodeBlock cached)
-    {
-        int epoch = _target.ProcessedData.Epoch;
-        if (!_codeInfoEpochs.TryGetValue(key, out int checkedEpoch) || checkedEpoch == epoch)
-            return;
-
-        _codeInfoEpochs[key] = epoch;
-        CodeBlock? fresh = GetCodeBlock(ip);
-        string Describe(CodeBlock? block) => block is null
-            ? "none"
-            : $"start=0x{block.StartAddress.Value:x},md=0x{block.MethodDescAddress.Value:x},offset=0x{block.RelativeOffset.Value:x},jm=0x{block.JitManagerAddress.Value:x}";
-        string keptText = Describe(cached);
-        string freshText = Describe(fresh);
-        CrossStopCache.RecordVerify(epoch, "contract", "em.codeInfo", key.Value, "CodeBlock", 0, keptText, freshText, keptText == freshText);
     }
 
     TargetPointer IExecutionManager.GetMethodDesc(CodeBlockHandle codeInfoHandle)
@@ -528,7 +412,7 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager, ICros
             Data.PortableEntryPoint portableEntryPoint = _target.ProcessedData.GetOrAdd<Data.PortableEntryPoint>(entrypoint.AsTargetPointer);
             return portableEntryPoint.MethodDesc;
         }
-        RangeSection range = FindRange(entrypoint);
+        RangeSection range = FindRangeSection(entrypoint);
         if (range.Data == null)
             return TargetPointer.Null;
         if (range.IsRangeList)
@@ -786,7 +670,7 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager, ICros
         // The R2R range section covers the entire PE image (code + data), so this
         // works for import section addresses used by FindGCRefMap.
         TargetCodePointer codeAddr = CodePointerUtils.CodePointerFromAddress(address, _target);
-        RangeSection range = FindRange(codeAddr);
+        RangeSection range = FindRangeSection(codeAddr);
         if (range.Data is null)
             return TargetPointer.Null;
 
@@ -1035,7 +919,7 @@ internal sealed partial class ExecutionManagerCore<T> : IExecutionManager, ICros
 
     public CodeKind GetCodeKind(TargetCodePointer codeAddress)
     {
-        RangeSection range = FindRange(codeAddress);
+        RangeSection range = FindRangeSection(codeAddress);
         if (range.Data == null)
         {
             TargetPointer address = new(codeAddress.Value);

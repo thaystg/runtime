@@ -235,12 +235,4 @@ public abstract class ContractRegistry
     /// (e.g. on resume) or as part of a stress-harness re-read of live target state.
     /// </summary>
     public abstract void Flush(FlushScope scope);
-
-    /// <summary>
-    /// Drops cross-stop cached results that may depend on target memory in [address, address + size).
-    /// Only called when <see cref="CrossStopCache.Enabled"/> is set.
-    /// </summary>
-    public virtual void EvictCrossStopRange(ulong address, ulong size)
-    {
-    }
 }

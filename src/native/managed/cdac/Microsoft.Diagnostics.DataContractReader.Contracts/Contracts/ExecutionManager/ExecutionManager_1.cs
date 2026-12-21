@@ -6,7 +6,7 @@ using Microsoft.Diagnostics.DataContractReader.ExecutionManagerHelpers;
 
 namespace Microsoft.Diagnostics.DataContractReader.Contracts;
 
-public sealed class ExecutionManager_1 : IExecutionManager, ICrossStopContract
+public sealed class ExecutionManager_1 : IExecutionManager
 {
     private IExecutionManager _executionManagerCore;
 
@@ -39,6 +39,4 @@ public sealed class ExecutionManager_1 : IExecutionManager, ICrossStopContract
     public CodeKind GetCodeKind(TargetCodePointer codeAddress) => _executionManagerCore.GetCodeKind(codeAddress);
     public TargetPointer FindReadyToRunModule(TargetPointer address) => _executionManagerCore.FindReadyToRunModule(address);
     public void Flush(FlushScope scope) => _executionManagerCore.Flush(scope);
-
-    void ICrossStopContract.EvictRange(ulong address, ulong size) => (_executionManagerCore as ICrossStopContract)?.EvictRange(address, size);
 }

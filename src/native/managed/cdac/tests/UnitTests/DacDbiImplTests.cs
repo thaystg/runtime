@@ -29,6 +29,18 @@ public unsafe class DacDbiImplTests
     private const uint DebuggerIgnorePdbsPriv = 0x00008000;
     private const ulong CorDBDefaultEnCFunctionVersion = 1;
 
+    [Fact]
+    public void FlushCacheFlushesAllContractState()
+    {
+        TestPlaceholderTarget target = new TestPlaceholderTarget.Builder(new() { IsLittleEndian = true, Is64Bit = true }).Build();
+        Mock<ContractRegistry> registry = new();
+        target.SetContracts(registry.Object);
+        DacDbiImpl dacDbi = new(target, legacyObj: null, new());
+
+        Assert.Equal(System.HResults.S_OK, dacDbi.FlushCache());
+        registry.Verify(r => r.Flush(FlushScope.All), Times.Once);
+    }
+
     [Theory]
     [MemberData(nameof(RuntimeProductVersions))]
     public void GetRuntimeVersion_ReportsTargetProductVersion(MockTarget.Architecture arch, string productVersion)

@@ -15,7 +15,7 @@ using System.Reflection;
 
 namespace Microsoft.Diagnostics.DataContractReader.Contracts;
 
-internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem, ICrossStopContract
+internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem
 {
     private const int TYPE_MASK_OFFSET = 27; // offset of type in field desc flags2
     private readonly Target _target;
@@ -38,27 +38,8 @@ internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem, ICrossStopCont
     // allocate a new handle each time.
     private readonly Dictionary<TargetPointer, TargetTypeHandle> _targetTypeHandles = new();
 
-    // Cross-stop cache only (CrossStopCache.Enabled): MethodDesc pointers already validated, with their chunk and the
-    // stop in which the entry was last checked. MethodDesc data itself is re-read in every stop.
-    private readonly Dictionary<TargetPointer, (TargetPointer Chunk, int Epoch)> _validatedMethodDescs = new();
-
     public void Flush(FlushScope scope)
     {
-        _methodDescs.Clear();
-        if (scope == FlushScope.ForwardExecution && CrossStopCache.Enabled)
-        {
-            // Type data, constructed-type lookups and global well-known pointers cannot change while the target runs.
-            if (CrossStopCache.Logging)
-            {
-                CrossStopCache.RecordKept("rts.methodTables", _methodTables.Count);
-                CrossStopCache.RecordKept("rts.typeHandles", _typeHandles.Count);
-                CrossStopCache.RecordKept("rts.validatedMethodDescs", _validatedMethodDescs.Count);
-            }
-
-            return;
-        }
-
-        _validatedMethodDescs.Clear();
         _freeObjectMethodTablePointer.Clear();
         _objectMethodTablePointer.Clear();
         _continuationMethodTablePointer.Clear();
@@ -68,44 +49,6 @@ internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem, ICrossStopCont
         _methodDescs.Clear();
         _typeHandles.Clear();
         _targetTypeHandles.Clear();
-    }
-
-    void ICrossStopContract.EvictRange(ulong address, ulong size)
-    {
-        ulong end = address + Math.Max(size, 1);
-        ulong methodTableSize = _target.GetTypeInfo(DataType.MethodTable).Size ?? (ulong)(16 * _target.PointerSize);
-        ulong methodDescSize = _target.GetTypeInfo(DataType.MethodDesc).Size ?? (ulong)(2 * _target.PointerSize);
-        bool Overlaps(TargetPointer start, ulong length) => start.Value < end && address < start.Value + length;
-
-        List<TargetPointer> methodTables = [];
-        foreach (TargetPointer key in _methodTables.Keys)
-        {
-            if (Overlaps(key, methodTableSize))
-                methodTables.Add(key);
-        }
-        foreach (TargetPointer key in methodTables)
-        {
-            _methodTables.Remove(key);
-            _targetTypeHandles.Remove(key);
-        }
-
-        List<TypeKey> typeHandles = [];
-        foreach (KeyValuePair<TypeKey, ITypeHandle> pair in _typeHandles)
-        {
-            if (Overlaps(pair.Value.Address, methodTableSize))
-                typeHandles.Add(pair.Key);
-        }
-        foreach (TypeKey key in typeHandles)
-            _typeHandles.Remove(key);
-
-        List<TargetPointer> methodDescs = [];
-        foreach (TargetPointer key in _validatedMethodDescs.Keys)
-        {
-            if (Overlaps(key, methodDescSize))
-                methodDescs.Add(key);
-        }
-        foreach (TargetPointer key in methodDescs)
-            _validatedMethodDescs.Remove(key);
     }
 
     private TargetTypeHandle GetOrCreateTargetTypeHandle(TargetPointer address)
@@ -1594,9 +1537,6 @@ internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem, ICrossStopCont
     }
 
     ITypeHandle? IRuntimeTypeSystem.GetConstructedType(ITypeHandle? typeHandle, CorElementType corElementType, int rank, ImmutableArray<ITypeHandle?> typeArguments, SignatureCallingConvention callConv)
-        => GetConstructedTypeCore(typeHandle, corElementType, rank, typeArguments, callConv);
-
-    private ITypeHandle? GetConstructedTypeCore(ITypeHandle? typeHandle, CorElementType corElementType, int rank, ImmutableArray<ITypeHandle?> typeArguments, SignatureCallingConvention callConv)
     {
         if (typeHandle is null && corElementType != CorElementType.FnPtr)
             return null;
@@ -1847,38 +1787,12 @@ internal partial struct RuntimeTypeSystem_1 : IRuntimeTypeSystem, ICrossStopCont
         }
 
         TargetPointer methodDescChunkPointer;
-        if (validate && CrossStopCache.Enabled && _validatedMethodDescs.TryGetValue(methodDescPointer, out (TargetPointer Chunk, int Epoch) validated))
-        {
-            methodDescChunkPointer = validated.Chunk;
-            int epoch = _target.ProcessedData.Epoch;
-            if (CrossStopCache.Verify && validated.Epoch != epoch)
-            {
-                _validatedMethodDescs[methodDescPointer] = (validated.Chunk, epoch);
-                bool valid;
-                TargetPointer freshChunk;
-                string? previous = CrossStopCache.EnterPhase("verify");
-                try
-                {
-                    valid = _methodValidation.ValidateMethodDescPointer(methodDescPointer, out freshChunk);
-                }
-                finally
-                {
-                    CrossStopCache.ExitPhase(previous);
-                }
-
-                CrossStopCache.RecordVerify(epoch, "contract", "rts.validatedMethodDesc", methodDescPointer, "Chunk", 0,
-                    $"0x{validated.Chunk.Value:x}", valid ? $"0x{freshChunk.Value:x}" : "invalid", valid && freshChunk == validated.Chunk);
-            }
-        }
-        else if (validate)
+        if (validate)
         {
             if (!_methodValidation.ValidateMethodDescPointer(methodDescPointer, out methodDescChunkPointer))
             {
                 throw new ArgumentException("Invalid method desc pointer", nameof(methodDescPointer));
             }
-
-            if (CrossStopCache.Enabled)
-                _validatedMethodDescs[methodDescPointer] = (methodDescChunkPointer, _target.ProcessedData.Epoch);
         }
         else
         {

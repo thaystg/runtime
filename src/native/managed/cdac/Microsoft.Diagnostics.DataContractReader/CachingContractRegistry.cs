@@ -134,13 +134,4 @@ internal sealed class CachingContractRegistry : ContractRegistry
             contract.Flush(scope);
         }
     }
-
-    public override void EvictCrossStopRange(ulong address, ulong size)
-    {
-        foreach (IContract contract in _contracts.Values)
-        {
-            if (contract is ICrossStopContract crossStop)
-                crossStop.EvictRange(address, size);
-        }
-    }
 }

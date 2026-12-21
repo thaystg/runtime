@@ -14,6 +14,36 @@ namespace Microsoft.Diagnostics.DataContractReader.Tests.ContractDescriptor;
 
 public unsafe partial class TargetTests
 {
+    [Theory]
+    [InlineData(FlushScope.All)]
+    [InlineData(FlushScope.ForwardExecution)]
+    public void FlushDropsCachedData(FlushScope scope)
+    {
+        const ulong address = 0x1000;
+        byte[] memory = new byte[4];
+        BitConverter.TryWriteBytes(memory, 1u);
+        TargetTestHelpers helpers = new(new MockTarget.Architecture { IsLittleEndian = true, Is64Bit = true });
+        ContractDescriptorBuilder builder = new(helpers);
+        builder.AddHeapFragment(new MockMemorySpace.HeapFragment { Address = address, Data = memory, Name = "Data" });
+        ContractDescriptorBuilder.DescriptorBuilder descriptor = new(builder);
+        descriptor.SetTypes(new Dictionary<DataType, Target.TypeInfo>())
+            .SetGlobals(Array.Empty<(string, ulong, string?)>())
+            .SetContracts([]);
+        ContractDescriptorTarget target = builder.CreateTarget(descriptor);
+
+        Assert.Equal(1u, target.ProcessedData.GetOrAdd<FlushTestData>(address).Value);
+        BitConverter.TryWriteBytes(memory, 2u);
+        Assert.Equal(1u, target.ProcessedData.GetOrAdd<FlushTestData>(address).Value);
+        target.Flush(scope);
+        Assert.Equal(2u, target.ProcessedData.GetOrAdd<FlushTestData>(address).Value);
+    }
+
+    private sealed class FlushTestData(uint value) : Data.IData<FlushTestData>
+    {
+        public uint Value { get; } = value;
+        public static FlushTestData Create(Target target, TargetPointer address) => new(target.Read<uint>(address));
+    }
+
     private static readonly Dictionary<DataType, Target.TypeInfo> TestTypes = new()
     {
         // Size and fields

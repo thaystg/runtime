@@ -27,7 +27,6 @@ public sealed unsafe partial class DacDbiImpl : IDacDbiInterface
 
     private readonly Lock _apiLock;
     private readonly Target _target;
-    private bool? _isWasmTarget;
     private IDacDbiInterface? _legacy;
     private ComObject? _legacyComObject;
     private ComObject? _dataTargetComObject;
@@ -81,30 +80,10 @@ public sealed unsafe partial class DacDbiImpl : IDacDbiInterface
         _dataTargetComObject = dataTargetComObject;
     }
 
-    private bool IsWasmTarget()
-    {
-        if (_isWasmTarget is bool cached)
-            return cached;
-
-        try
-        {
-            _isWasmTarget = _target.Contracts.RuntimeInfo.GetTargetArchitecture() == RuntimeInfoArchitecture.Wasm;
-        }
-        catch (System.Exception)
-        {
-            return false;
-        }
-
-        return _isWasmTarget.Value;
-    }
-
     public int FlushCache()
     {
         using Lock.Scope scope = _apiLock.EnterScope();
-
-        // The DBI flushes when the target has executed forward (continue, IPC replies). When the cross-stop cache
-        // applies to this target, immutable runtime data survives; otherwise everything is dropped as before.
-        _target.Flush(CrossStopCache.AppliesTo(IsWasmTarget()) ? FlushScope.ForwardExecution : FlushScope.All);
+        _target.Flush(FlushScope.All);
 
         if (_legacy is not null)
         {

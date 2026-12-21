@@ -48,38 +48,6 @@ public static class Entrypoints
             Contracts.CoreCLRContracts.ValidateForDataAccess(target, apiLock);
     }
 
-    // Called by the DBI (when exported) after it writes target memory, so kept cross-stop data that overlaps the write
-    // is dropped. No-op unless DOTNET_CDAC_CROSS_STOP_CACHE=1.
-    [UnmanagedCallersOnly(EntryPoint = "CdacNotifyTargetWrite")]
-    private static int CdacNotifyTargetWrite(ulong address, ulong size)
-    {
-        try
-        {
-            CrossStopCache.NotifyTargetWrite(address, size);
-            return HResults.S_OK;
-        }
-        catch (Exception ex)
-        {
-            return ex.HResult < 0 ? ex.HResult : HResults.E_FAIL;
-        }
-    }
-
-    // Called by the DBI (when exported) before flushes that do not follow forward execution of the same target state
-    // (for example FlushAll), so the next flush drops all kept cross-stop data. No-op unless the cache is enabled.
-    [UnmanagedCallersOnly(EntryPoint = "CdacInvalidateAll")]
-    private static int CdacInvalidateAll()
-    {
-        try
-        {
-            CrossStopCache.InvalidateAll("dbi-invalidate-all");
-            return HResults.S_OK;
-        }
-        catch (Exception ex)
-        {
-            return ex.HResult < 0 ? ex.HResult : HResults.E_FAIL;
-        }
-    }
-
     [UnmanagedCallersOnly(EntryPoint = $"{CDAC}init")]
     private static unsafe int Init(
         ulong descriptor,
