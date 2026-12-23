@@ -31,23 +31,6 @@ public static class Entrypoints
     // Native CONTEXT and DT_CONTEXT declarations require 16-byte alignment.
     private const nuint ContextAlignment = 16;
 
-    // WASM builds omit features (for example code versioning and COM wrappers) whose contracts the eager check requires.
-    private static void ValidateForDataAccessUnlessWasm(Target target, Lock apiLock)
-    {
-        bool isWasm;
-        try
-        {
-            isWasm = target.Contracts.RuntimeInfo.GetTargetArchitecture() == Contracts.RuntimeInfoArchitecture.Wasm;
-        }
-        catch (Exception)
-        {
-            isWasm = false;
-        }
-
-        if (!isWasm)
-            Contracts.CoreCLRContracts.ValidateForDataAccess(target, apiLock);
-    }
-
     [UnmanagedCallersOnly(EntryPoint = $"{CDAC}init")]
     private static unsafe int Init(
         ulong descriptor,
@@ -211,7 +194,7 @@ public static class Entrypoints
             if (cdacHandle is null)
                 return HResults.E_INVALIDARG;
 
-            ValidateForDataAccessUnlessWasm(cdacHandle.Target, cdacHandle.ApiLock);
+            Contracts.CoreCLRContracts.ValidateForDataAccess(cdacHandle.Target, cdacHandle.ApiLock);
 
             object? legacyImpl = legacyImplPtr != IntPtr.Zero
                 ? ComInterfaceMarshaller<ISOSDacInterface>.ConvertToManaged((void*)legacyImplPtr)
@@ -322,7 +305,7 @@ public static class Entrypoints
             dataTargetComObject = (ComObject)(object)dataTarget;
             ContractDescriptorTarget target = CreateTargetFromCorDebugDataTarget(dataTarget, contractDescriptorAddress, runtimeBase);
             Lock apiLock = new();
-            ValidateForDataAccessUnlessWasm(target, apiLock);
+            Contracts.CoreCLRContracts.ValidateForDataAccess(target, apiLock);
             Legacy.DacDbiImpl impl = new(target, legacyObj: null, apiLock: apiLock, dataTargetComObject: dataTargetComObject);
             *iface = ComInterfaceMarshaller<IDacDbiInterface>.ConvertToUnmanaged(impl);
             dataTargetComObject = null;

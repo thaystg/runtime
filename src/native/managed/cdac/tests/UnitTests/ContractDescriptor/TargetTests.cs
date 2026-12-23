@@ -559,6 +559,99 @@ public unsafe partial class TargetTests
 
     [Theory]
     [ClassData(typeof(MockTarget.StdArch))]
+    public void ValidateForDataAccess_WasmWithoutOptionalContracts_ValidatesRemainingContracts(MockTarget.Architecture arch)
+    {
+        foreach (string? missingRequired in new string?[] { null, "CodeVersions", "RuntimeMutableTypeSystem" })
+        {
+            TargetTestHelpers helpers = new(arch);
+            ContractDescriptorBuilder builder = new(helpers);
+            ContractDescriptorBuilder.DescriptorBuilder descriptor = new(builder);
+            Dictionary<string, string> contracts = s_requiredDataAccessContracts
+                .Where(pair => pair.Key is not ("ComWrappers" or "ReJIT" or "PrecodeStubs") && pair.Key != missingRequired)
+                .ToDictionary(static pair => pair.Key, static pair => pair.Value);
+            contracts["StackWalk"] = "c2";
+            descriptor
+                .SetContracts(contracts)
+                .SetGlobals(
+                [
+                    (Constants.Globals.Architecture, null, "wasm", "string"),
+                    (Constants.Globals.RuntimeProductVersionString, null, "12.0.0", "string"),
+                    (Constants.Globals.FeaturePortableEntrypoints, 1ul, null, "uint8"),
+                ]);
+            Assert.True(builder.TryCreateTarget(descriptor, out ContractDescriptorTarget? target));
+
+            if (missingRequired is null)
+                Contracts.CoreCLRContracts.ValidateForDataAccess(target);
+            else
+                Assert.Equal(missingRequired, Assert.Throws<ContractMissingException>(
+                    () => Contracts.CoreCLRContracts.ValidateForDataAccess(target)).ContractName);
+        }
+    }
+
+    [Theory]
+    [ClassData(typeof(MockTarget.StdArch))]
+    public void ValidateForDataAccess_NonWasmAndUnknownArchitecture_RequireContracts(MockTarget.Architecture arch)
+    {
+        foreach (string? architecture in new string?[] { "x64", "unknown-architecture", null })
+        foreach (string missingContract in new[] { "ComWrappers", "ReJIT" })
+        {
+            TargetTestHelpers helpers = new(arch);
+            ContractDescriptorBuilder builder = new(helpers);
+            ContractDescriptorBuilder.DescriptorBuilder descriptor = new(builder);
+            descriptor.SetContracts(s_requiredDataAccessContracts
+                .Where(pair => pair.Key != missingContract)
+                .ToDictionary(static pair => pair.Key, static pair => pair.Value));
+            if (architecture is not null)
+                descriptor.SetGlobals([(Constants.Globals.Architecture, null, architecture, "string")]);
+            Assert.True(builder.TryCreateTarget(descriptor, out ContractDescriptorTarget? target));
+
+            Assert.Equal(missingContract, Assert.Throws<ContractMissingException>(
+                () => Contracts.CoreCLRContracts.ValidateForDataAccess(target)).ContractName);
+        }
+    }
+
+    [Theory]
+    [ClassData(typeof(MockTarget.StdArch))]
+    public void ValidateForDataAccess_WasmAdvertisedOptionalContracts_RejectsUnknownVersions(MockTarget.Architecture arch)
+    {
+        foreach (string contract in new[] { "ComWrappers", "ReJIT" })
+        {
+            TargetTestHelpers helpers = new(arch);
+            ContractDescriptorBuilder builder = new(helpers);
+            ContractDescriptorBuilder.DescriptorBuilder descriptor = new(builder);
+            Dictionary<string, string> contracts = new(s_requiredDataAccessContracts) { [contract] = "future-version" };
+            descriptor.SetContracts(contracts)
+                .SetGlobals([(Constants.Globals.Architecture, null, "wasm", "string")]);
+            Assert.True(builder.TryCreateTarget(descriptor, out ContractDescriptorTarget? target));
+
+            Assert.Equal(contract, Assert.Throws<ContractUnrecognizedException>(
+                () => Contracts.CoreCLRContracts.ValidateForDataAccess(target)).ContractName);
+        }
+    }
+
+    [Theory]
+    [ClassData(typeof(MockTarget.StdArch))]
+    public void ValidateForDataAccess_WasmWithComWrappersEnabled_RequiresContract(MockTarget.Architecture arch)
+    {
+        TargetTestHelpers helpers = new(arch);
+        ContractDescriptorBuilder builder = new(helpers);
+        ContractDescriptorBuilder.DescriptorBuilder descriptor = new(builder);
+        descriptor.SetContracts(s_requiredDataAccessContracts
+                .Where(static pair => pair.Key != "ComWrappers")
+                .ToDictionary(static pair => pair.Key, static pair => pair.Value))
+            .SetGlobals(
+            [
+                (Constants.Globals.Architecture, null, "wasm", "string"),
+                (Constants.Globals.FeatureComWrappers, 1ul, null, "uint8"),
+            ]);
+        Assert.True(builder.TryCreateTarget(descriptor, out ContractDescriptorTarget? target));
+
+        Assert.Equal("ComWrappers", Assert.Throws<ContractMissingException>(
+            () => Contracts.CoreCLRContracts.ValidateForDataAccess(target)).ContractName);
+    }
+
+    [Theory]
+    [ClassData(typeof(MockTarget.StdArch))]
     public void ValidateForDataAccess_Net11Target_DoesNotRequireExternalMemoryHandles(MockTarget.Architecture arch)
     {
         TargetTestHelpers targetTestHelpers = new(arch);

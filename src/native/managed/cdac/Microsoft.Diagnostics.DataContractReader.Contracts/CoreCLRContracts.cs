@@ -86,9 +86,10 @@ public static class CoreCLRContracts
     /// provided for the target. Contract availability is checked without instantiating the
     /// contracts except for <see cref="IRuntimeInfo"/> and <see cref="IFeatureFlags"/>, which are read
     /// so that platform- and feature-specific contracts are validated only when the target uses them.
-    /// Other in-box (main-descriptor) contracts are required unconditionally. Contracts published by a
-    /// sub-descriptor are version-checked always, but their absence is tolerated while their
-    /// sub-descriptor is still pending.
+    /// Other in-box (main-descriptor) contracts are required unconditionally, except that WebAssembly
+    /// targets may omit contracts for unsupported features. Advertised optional contracts are still
+    /// version-checked. Contracts published by a sub-descriptor are version-checked always, but their
+    /// absence is tolerated while their sub-descriptor is still pending.
     /// </summary>
     /// <param name="target">The target being validated (source of the contract registry and
     /// sub-descriptor resolution state).</param>
@@ -109,13 +110,12 @@ public static class CoreCLRContracts
 
         // In-box (main-descriptor) contract accesses across the ISOSDac* and IXCLRData* surface that
         // SOSDacImpl exposes. These live in the main descriptor, present as soon as the runtime module
-        // is loaded, so they are required eagerly and unconditionally - a genuinely-missing one is a
-        // serviceability failure even at early attach. IObjectiveCMarshal is intentionally omitted:
+        // is loaded, so these are required eagerly - a genuinely-missing one is a serviceability
+        // failure even at early attach. IObjectiveCMarshal is intentionally omitted:
         // SOS reaches it through TryGetContract so its absence degrades gracefully rather than faulting.
         Validate<IAuxiliarySymbols>(registry);
         Validate<ICodeNotifications>(registry);
         Validate<ICodeVersions>(registry);
-        Validate<IComWrappers>(registry);
         Validate<IDacStreams>(registry);
         Validate<IDebugInfo>(registry);
         Validate<IEcmaMetadata>(registry);
@@ -126,7 +126,6 @@ public static class CoreCLRContracts
         Validate<ILoader>(registry);
         Validate<INotifications>(registry);
         Validate<IObject>(registry);
-        Validate<IReJIT>(registry);
         Validate<IRuntimeInfo>(registry);
         Validate<IRuntimeTypeSystem>(registry);
         Validate<ISignature>(registry);
@@ -134,6 +133,20 @@ public static class CoreCLRContracts
         Validate<IStressLog>(registry);
         Validate<ISyncBlock>(registry);
         Validate<IThread>(registry);
+
+        bool isWasm = registry.RuntimeInfo.GetTargetArchitecture() == RuntimeInfoArchitecture.Wasm;
+        // WASM builds can omit COM wrappers and profiling. Validate either contract when
+        // advertised, and require COM wrappers when the target says the feature is enabled.
+        if (!isWasm || registry.FeatureFlags.IsEnabled(RuntimeFeature.ComWrappers)
+            || registry.TryGetContractVersion<IComWrappers>(out _))
+        {
+            Validate<IComWrappers>(registry);
+        }
+
+        if (!isWasm || registry.TryGetContractVersion<IReJIT>(out _))
+        {
+            Validate<IReJIT>(registry);
+        }
 
         if (!registry.FeatureFlags.IsEnabled(RuntimeFeature.PortableEntrypoints))
         {
