@@ -627,18 +627,6 @@ IEnumerable<TargetPointer> GetAvailableTypeParams(ModuleHandle handle, uint? has
     return entries.Select(entry => entry.TypeHandle);
 }
 
-IEnumerable<TargetPointer> GetAvailableTypeParams(ModuleHandle handle, uint hash)
-{
-    TargetPointer availableTypeParams = target.ReadPointer(handle.Address + /* Module::AvailableTypeParams offset */);
-    if (availableTypeParams == TargetPointer.Null) yield break;
-
-    DacEnumerableHash table = new(target, availableTypeParams, target.GetTypeInfo(DataType.EETypeHashTable));
-    // Lookup reads selected buckets, including resize-linked arrays (see below).
-    // Clear the hot-entry flag; the caller must still compare the complete type key.
-    foreach (TargetPointer entry in table.Lookup(hash))
-        yield return target.ReadPointer(entry) & ~0x1ul;
-}
-
 IEnumerable<TargetPointer> GetInstantiatedMethods(ModuleHandle handle)
 {
     TargetPointer instMethodHashTable = target.ReadPointer(handle.Address + /* Module::InstMethodHashTable offset */);
